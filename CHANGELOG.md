@@ -7,6 +7,8 @@
 - In the full window, name, vendor, and ports grow to the longest value, then share the width that is left. Latency, MAC, and source stay as wide as a full value. Ports stays on its header until a host has an open port. The dropdown still hides a column that does not fit.
 - The filter text and latency lines have a label above the field. A faded example stays in an empty field until you type. Latency shows that example while the limit is off.
 - Options shows Set Super+Alt+N above the Range and ports label, in the dropdown and the window, while that chord is free. `b` sets it. That button has no hide control. Dismissing the offer under Open full does not hide it.
+- Stopping a scan terminates the ping, name-lookup, and port-check programs it started, including when those programs have no deadline of their own.
+- Publishing the hotkey block keeps a `bindings.lua` that changed before the new file is swapped in.
 
 ## 0.1.2
 

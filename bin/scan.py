@@ -7,8 +7,10 @@ JSON lines on stdout. Addresses, MACs, and ports are checked again here
 before any program runs.
 """
 
+import ctypes
 import datetime
 import errno
+import fcntl
 import ipaddress
 import json
 import os
@@ -234,7 +236,31 @@ def magic_packet(mac):
     return b"\xff" * 6 + raw * 16
 
 
+# Children run in their own sessions, so killing this process does not reach
+# them. SIGTERM reaps every live session before the shell's SIGKILL backstop.
+_CANCEL = threading.Event()
+_STOP_EVENT = None
+_LIVE = []
+_LIVE_LOCK = threading.Lock()
+_CANCEL_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+_RENAME_EXCHANGE = 2
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.renameat2.argtypes = (
+    ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+)
+_LIBC.renameat2.restype = ctypes.c_int
+
+
+def _stopping():
+    if _CANCEL.is_set():
+        return True
+    event = _STOP_EVENT
+    return event is not None and event.is_set()
+
+
 def _kill_group(pid, sig=signal.SIGTERM):
+    if not pid:
+        return
     try:
         os.killpg(pid, sig)
     except (ProcessLookupError, PermissionError, OSError):
@@ -244,26 +270,128 @@ def _kill_group(pid, sig=signal.SIGTERM):
             return
 
 
+def _spawn(argv, env, stdin, stdout=subprocess.PIPE):
+    """Start one session and remember it. A cancel that won the lock spawns nothing."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
+    try:
+        with _LIVE_LOCK:
+            if _stopping():
+                raise ScanError("cancelled")
+            proc = subprocess.Popen(
+                argv,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                env=env,
+            )
+            _LIVE.append(proc)
+            return proc
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def _untrack(proc):
+    with _LIVE_LOCK:
+        try:
+            _LIVE.remove(proc)
+        except ValueError:
+            pass
+
+
+def _reap_procs(procs, grace=0.25):
+    """TERM the sessions, then KILL any that ignore it. getent and avahi have no deadline of their own."""
+    live = []
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_group(proc.pid, signal.SIGTERM)
+            live.append(proc)
+    deadline = time.monotonic() + grace
+    for proc in live:
+        if proc.poll() is not None:
+            continue
+        remain = deadline - time.monotonic()
+        try:
+            proc.wait(timeout=max(0.0, remain))
+        except subprocess.TimeoutExpired:
+            pass
+    for proc in live:
+        if proc.poll() is None:
+            _kill_group(proc.pid, signal.SIGKILL)
+    for proc in live:
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _reap_tracked():
+    with _LIVE_LOCK:
+        procs = [proc for proc in list(_LIVE) if proc.poll() is None]
+    _reap_procs(procs)
+
+
+def _on_stop(_signum, _frame):
+    event = _STOP_EVENT
+    if event is not None:
+        event.set()
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
+    try:
+        with _LIVE_LOCK:
+            _CANCEL.set()
+            procs = [proc for proc in list(_LIVE) if proc.poll() is None]
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    _reap_procs(procs)
+
+
+def _close_streams(proc):
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _finish_child(proc, kill_grace=2):
+    try:
+        if proc.poll() is None:
+            _kill_group(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=kill_grace)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc.pid, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        _untrack(proc)
+        _close_streams(proc)
+
+
 def run_capped(argv, timeout, max_bytes, err_max=4096, env=None):
     if not argv or not isinstance(argv[0], str) or not argv[0].startswith("/") or argv[0] == "/":
         raise ScanError("absolute command required")
     for arg in argv:
         if not isinstance(arg, str) or "\x00" in arg:
             raise ScanError("bad argument")
+    if _stopping():
+        raise ScanError("cancelled")
     child_env = {"PATH": "/usr/bin", "LC_ALL": "C"}
     if env:
         for key in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
             value = env.get(key)
             if isinstance(value, str) and value:
                 child_env[key] = value
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        env=child_env,
-    )
+    proc = _spawn(argv, child_env, subprocess.DEVNULL)
     deadline = time.monotonic() + timeout
     out = bytearray()
     err = bytearray()
@@ -272,6 +400,9 @@ def run_capped(argv, timeout, max_bytes, err_max=4096, env=None):
     timed_out = False
     try:
         while streams:
+            if _stopping():
+                timed_out = True
+                break
             remain = deadline - time.monotonic()
             if remain <= 0:
                 timed_out = True
@@ -295,30 +426,11 @@ def run_capped(argv, timeout, max_bytes, err_max=4096, env=None):
                     overflow = True
                     streams = []
                     break
-        if proc.poll() is None:
-            _kill_group(proc.pid)
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                _kill_group(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=2)
-        else:
-            proc.wait(timeout=1)
     finally:
-        if proc.poll() is None:
-            _kill_group(proc.pid, signal.SIGKILL)
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-        for stream in (proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
+        _finish_child(proc, 0.25 if _stopping() else 2)
     if overflow:
         raise ScanError("output exceeded limit")
-    if timed_out:
+    if timed_out or _stopping():
         return 124, bytes(out), bytes(err)
     return proc.returncode if proc.returncode is not None else 1, bytes(out), bytes(err)
 
@@ -532,15 +644,23 @@ def tool_gaps(ping=PING_BIN, ip_bin=IP_BIN, arp=ARP_PATH, oui=OUI_PATH,
 
 
 def probe_host(ip, ports, port_checks, nc_bin, ping_bin, getent_bin, avahi_bin, arp, oui_path, oui_cache, lookup_slots):
+    if _stopping():
+        return None
     millis = ping_host(ip, ping_bin)
-    if millis is None:
+    if _stopping() or millis is None:
+        if _stopping():
+            return None
         return {
             "ip": ip, "alive": False, "ms": None, "mac": "", "vendor": "",
             "hostname": "", "hostnameSource": "", "ports": [],
         }
     with lookup_slots:
+        if _stopping():
+            return None
         mac = arp.get(ip, "")
         hostname, source = lookup_hostname(ip, getent_bin, avahi_bin)
+        if _stopping():
+            return None
         opened = open_ports(ip, ports, nc_bin) if port_checks else []
     vendor = lookup_vendor(mac, oui_path, oui_cache) if mac else ""
     return {
@@ -558,6 +678,7 @@ def probe_host(ip, ports, port_checks, nc_bin, ping_bin, getent_bin, avahi_bin, 
 def scan_hosts(range_text, ports, port_checks, ping_bin=PING_BIN, nc_bin=None, getent_bin=GETENT_BIN,
                avahi_bin=None, ip_bin=IP_BIN, oui_path=OUI_PATH, arp_path=ARP_PATH,
                concurrency=POOL_DEFAULT, deadline_s=SCAN_DEADLINE, emit_fn=None, stop=None):
+    global _STOP_EVENT
     raw, hosts = expand_range(range_text)
     ports = parse_ports(ports)
     if not isinstance(port_checks, bool):
@@ -577,37 +698,40 @@ def scan_hosts(range_text, ports, port_checks, ping_bin=PING_BIN, nc_bin=None, g
         avahi_bin = which_first(AVAHI_CANDIDATES)
     sender = emit_fn or emit
     stopper = stop or threading.Event()
-    arp = {}
-    arp.update(read_arp_table(arp_path))
-    arp.update(read_neigh(ip_bin))
-    oui_cache = {}
-    lookup_slots = threading.BoundedSemaphore(8)
-    results = []
-    done = 0
-    lock = threading.Lock()
-    deadline = time.monotonic() + deadline_s
-
-    def one(ip):
-        if stopper.is_set() or time.monotonic() > deadline:
-            return None
-        try:
-            return probe_host(ip, ports, port_checks, nc_bin, ping_bin, getent_bin, avahi_bin, arp, oui_path, oui_cache, lookup_slots)
-        except ScanError:
-            return {
-                "ip": ip, "alive": False, "ms": None, "mac": "", "vendor": "",
-                "hostname": "", "hostnameSource": "", "ports": [],
-            }
-
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    executor = ThreadPoolExecutor(max_workers=workers)
-    futures = []
+    previous_stop = _STOP_EVENT
+    _STOP_EVENT = stopper
+    executor = None
     try:
+        arp = {}
+        arp.update(read_arp_table(arp_path))
+        arp.update(read_neigh(ip_bin))
+        oui_cache = {}
+        lookup_slots = threading.BoundedSemaphore(8)
+        results = []
+        done = 0
+        lock = threading.Lock()
+        deadline = time.monotonic() + deadline_s
+
+        def one(ip):
+            if _stopping() or time.monotonic() > deadline:
+                return None
+            try:
+                return probe_host(ip, ports, port_checks, nc_bin, ping_bin, getent_bin, avahi_bin, arp, oui_path, oui_cache, lookup_slots)
+            except ScanError:
+                return {
+                    "ip": ip, "alive": False, "ms": None, "mac": "", "vendor": "",
+                    "hostname": "", "hostnameSource": "", "ports": [],
+                }
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        executor = ThreadPoolExecutor(max_workers=workers)
+        futures = []
         for ip in hosts:
-            if stopper.is_set():
+            if _stopping():
                 break
             futures.append(executor.submit(one, ip))
         for future in as_completed(futures):
-            if stopper.is_set() or time.monotonic() > deadline:
+            if _stopping() or time.monotonic() > deadline:
                 stopper.set()
                 break
             row = future.result()
@@ -621,7 +745,10 @@ def scan_hosts(range_text, ports, port_checks, ping_bin=PING_BIN, nc_bin=None, g
             sender({"t": "host", **row})
     finally:
         stopper.set()
-        executor.shutdown(wait=False, cancel_futures=True)
+        _reap_tracked()
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        _STOP_EVENT = previous_stop
     partial = done < len(hosts)
     results.sort(key=lambda row: tuple(int(part) for part in row["ip"].split(".")))
     alive = sum(1 for row in results if row["alive"])
@@ -922,25 +1049,23 @@ def copy_text(text):
         raise ScanError("nothing to copy")
     if not os.path.isfile(WL_COPY_BIN) or os.path.islink(WL_COPY_BIN):
         raise ScanError("copy needs wl-copy")
-    proc = subprocess.Popen(
+    proc = _spawn(
         [WL_COPY_BIN, "--"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        env={
+        {
             "PATH": "/usr/bin",
             "LC_ALL": "C",
             "WAYLAND_DISPLAY": SESSION["WAYLAND_DISPLAY"],
             "XDG_RUNTIME_DIR": SESSION["XDG_RUNTIME_DIR"],
         },
+        subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
     )
     err = bytearray()
     try:
         proc.stdin.write(blob)
         proc.stdin.close()
         deadline = time.monotonic() + 2
-        while proc.poll() is None and time.monotonic() < deadline:
+        while proc.poll() is None and time.monotonic() < deadline and not _stopping():
             ready, _, _ = select.select([proc.stderr], [], [], 0.2)
             if ready:
                 chunk = os.read(proc.stderr.fileno(), 1024)
@@ -949,15 +1074,10 @@ def copy_text(text):
                     if len(err) > 1024:
                         break
         if proc.poll() is None:
-            _kill_group(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=1)
             raise ScanError("copy failed")
         proc.wait(timeout=1)
     finally:
-        try:
-            proc.stderr.close()
-        except OSError:
-            pass
+        _finish_child(proc, 0.25)
     if proc.returncode != 0:
         raise ScanError(sanitize_text(err.decode("utf-8", "replace"), 80) or "copy failed")
 
@@ -1172,13 +1292,152 @@ def splice_hotkey_block(blob):
     return rendered
 
 
+def _exchange_names(dirfd, src, dst):
+    """Swap two names in one call. Both must already exist."""
+    rc = _LIBC.renameat2(dirfd, os.fsencode(src), dirfd, os.fsencode(dst), _RENAME_EXCHANGE)
+    if rc == 0:
+        return
+    err = ctypes.get_errno()
+    if err == errno.ENOENT:
+        raise FileNotFoundError(src)
+    raise OSError(err, os.strerror(err), src)
+
+
+def _identity_or_none(dirfd, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return info.st_dev, info.st_ino
+    finally:
+        os.close(fd)
+
+
+def _read_displaced(dirfd, name, limit):
+    """Bytes and identity of the inode now at name. None bytes means it cannot be compared."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return None, None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, None
+        os.set_blocking(fd, True)
+        blob = b""
+        while len(blob) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(blob)))
+            if not chunk:
+                break
+            blob += chunk
+        identity = (info.st_dev, info.st_ino)
+        if len(blob) > limit:
+            return None, identity
+        return blob, identity
+    finally:
+        os.close(fd)
+
+
+def _restore_published(dirfd, tmp, name, our_id):
+    """Put the displaced inode back when our file is still the one at name."""
+    if _identity_or_none(dirfd, name) != our_id:
+        return
+    try:
+        _exchange_names(dirfd, tmp, name)
+    except OSError:
+        return
+    # A save that landed during the swap is sitting on the temporary name.
+    if _identity_or_none(dirfd, name) == our_id:
+        try:
+            _exchange_names(dirfd, tmp, name)
+        except OSError:
+            return
+
+
+def _drop_temp(dirfd, tmp, name, our_id):
+    """Remove the temporary when it is not the file currently published at name."""
+    if tmp is None or our_id is None:
+        return
+    held = _identity_or_none(dirfd, tmp)
+    if held is None:
+        return
+    published = _identity_or_none(dirfd, name)
+    if held == published:
+        return
+    if held == our_id or published != our_id:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+
+
 def replace_if_current(dirfd, name, expected, data, limit):
-    """Write data only while the file is still expected. A newer file is kept."""
-    loaded = read_shared(dirfd, name, limit)
-    if loaded is None or loaded[0] != expected:
+    """Publish data only when the bytes we displace are still expected.
+
+    The directory lock keeps our own writers in order. The exchange is what
+    notices an editor or an Omarchy save: the inode that used to be at the
+    name is compared after the swap, and swapped back when it differs.
+    """
+    if not isinstance(expected, bytes) or not isinstance(data, bytes):
         return False
-    write_shared(dirfd, name, data, loaded[1], limit)
-    return True
+    if not _ok_component(name) or len(data) > limit or len(expected) > limit:
+        raise ScanError("refusing bindings")
+    fcntl.flock(dirfd, fcntl.LOCK_EX)
+    tmp = None
+    our_id = None
+    write_fd = -1
+    try:
+        loaded = read_shared(dirfd, name, limit)
+        if loaded is None or loaded[0] != expected:
+            return False
+        mode = loaded[1]
+        if mode & 0o022:
+            raise ScanError("refusing bindings")
+        import secrets
+        tmp = ".mellow-hotkey.%s.tmp" % secrets.token_hex(8)
+        write_fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            mode, dir_fd=dirfd,
+        )
+        os.fchmod(write_fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(write_fd, view)
+            if written <= 0:
+                raise ScanError("short write")
+            view = view[written:]
+        os.fsync(write_fd)
+        info = os.fstat(write_fd)
+        our_id = (info.st_dev, info.st_ino)
+        os.close(write_fd)
+        write_fd = -1
+        try:
+            _exchange_names(dirfd, tmp, name)
+        except FileNotFoundError:
+            return False
+        displaced, _displaced_id = _read_displaced(dirfd, tmp, limit)
+        if displaced == expected and _identity_or_none(dirfd, name) == our_id:
+            os.unlink(tmp, dir_fd=dirfd)
+            tmp = None
+            os.fsync(dirfd)
+            return True
+        _restore_published(dirfd, tmp, name, our_id)
+        return False
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        if tmp is not None and our_id is not None and _identity_or_none(dirfd, name) == our_id:
+            if _identity_or_none(dirfd, tmp) not in (None, our_id):
+                _restore_published(dirfd, tmp, name, our_id)
+        _drop_temp(dirfd, tmp, name, our_id)
+        try:
+            fcntl.flock(dirfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
 
 
 def binds_include_panel_chord(blob):
@@ -1236,37 +1495,6 @@ def read_shared(dirfd, name, limit):
         if len(blob) > limit:
             raise ScanError("refusing bindings")
         return blob, info.st_mode & 0o777
-    finally:
-        os.close(fd)
-
-
-def write_shared(dirfd, name, data, mode, limit):
-    """Replace one file in place, keeping its mode, without following a symlink."""
-    if not _ok_component(name) or not isinstance(data, bytes) or len(data) > limit:
-        raise ScanError("refusing bindings")
-    mode &= 0o777
-    if mode & 0o022:
-        raise ScanError("refusing bindings")
-    import secrets
-    tmp = ".mellow-hotkey.%s.tmp" % secrets.token_hex(8)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dirfd)
-    try:
-        os.fchmod(fd, mode)
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise ScanError("short write")
-            view = view[written:]
-        os.fsync(fd)
-        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-        os.fsync(dirfd)
-    except BaseException:
-        try:
-            os.unlink(tmp, dir_fd=dirfd)
-        except OSError:
-            pass
-        raise
     finally:
         os.close(fd)
 
@@ -1372,6 +1600,8 @@ def panel_hotkey(home, write):
 def main(argv):
     capture_session()
     scrub_environ()
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
     if len(argv) != 2 or argv[1] not in ("detect", "scan", "wol", "read-state", "write-state", "export", "copy", "tools", "hotkey-status", "hotkey-set"):
         return 2
     verb = argv[1]
@@ -1399,18 +1629,10 @@ def main(argv):
             req = read_request()
             if set(req) - {"range", "ports", "portChecks"}:
                 raise ScanError("request is not JSON")
-            stop = threading.Event()
-
-            def _stop(_signum, _frame):
-                stop.set()
-
-            signal.signal(signal.SIGTERM, _stop)
-            signal.signal(signal.SIGINT, _stop)
             doc = scan_hosts(
                 req.get("range", ""),
                 req.get("ports", ""),
                 req.get("portChecks", False) is True,
-                stop=stop,
             )
             try:
                 store_state(home, doc)

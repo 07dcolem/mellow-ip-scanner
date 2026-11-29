@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -379,7 +381,9 @@ class HotkeyTests(unittest.TestCase):
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- keep\n")
                 self.assertEqual(mode, 0o644)
-                scan.write_shared(directory, name, blob + b"next\n", mode, scan.MAX_BINDINGS)
+                self.assertTrue(scan.replace_if_current(
+                    directory, name, blob, blob + b"next\n", scan.MAX_BINDINGS
+                ))
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- keep\nnext\n")
                 self.assertEqual(mode, 0o644)
@@ -392,6 +396,139 @@ class HotkeyTests(unittest.TestCase):
                     scan.read_shared(directory, name, scan.MAX_BINDINGS)
             finally:
                 os.close(directory)
+
+    def test_an_intervening_save_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                name = "bindings.lua"
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
+                os.write(fd, b"-- current\n")
+                os.close(fd)
+                real = scan._exchange_names
+                state = {"done": False}
+
+                def rewrite_then_exchange(dirfd, src, dst):
+                    if not state["done"]:
+                        state["done"] = True
+                        out = os.open(dst, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+                        os.write(out, b"-- newer from editor\n")
+                        os.close(out)
+                    return real(dirfd, src, dst)
+
+                scan._exchange_names = rewrite_then_exchange
+                try:
+                    self.assertFalse(scan.replace_if_current(
+                        directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
+                    ))
+                finally:
+                    scan._exchange_names = real
+                blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
+                self.assertEqual(blob, b"-- newer from editor\n")
+                self.assertFalse(any(entry.startswith(".mellow-hotkey.") for entry in os.listdir(tmp)))
+            finally:
+                os.close(directory)
+
+    def test_a_deleted_file_is_not_recreated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                name = "bindings.lua"
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
+                os.write(fd, b"-- current\n")
+                os.close(fd)
+                real = scan._exchange_names
+                state = {"done": False}
+
+                def delete_then_exchange(dirfd, src, dst):
+                    if not state["done"]:
+                        state["done"] = True
+                        os.unlink(dst, dir_fd=dirfd)
+                    return real(dirfd, src, dst)
+
+                scan._exchange_names = delete_then_exchange
+                try:
+                    self.assertFalse(scan.replace_if_current(
+                        directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
+                    ))
+                finally:
+                    scan._exchange_names = real
+                self.assertIsNone(scan.read_shared(directory, name, scan.MAX_BINDINGS))
+                self.assertFalse(any(entry.startswith(".mellow-hotkey.") for entry in os.listdir(tmp)))
+            finally:
+                os.close(directory)
+
+
+class CancelTests(unittest.TestCase):
+    def tearDown(self):
+        scan._CANCEL.clear()
+        scan._STOP_EVENT = None
+        scan._reap_tracked()
+        scan._LIVE.clear()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, scan._CANCEL_SIGNALS)
+
+    def test_cancel_reaps_a_child_that_ignores_sigterm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = write_script(Path(tmp), "linger", """\
+                #!/usr/bin/python3 -I
+                import signal, sys, time
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                sys.stdout.write("ready\\n")
+                sys.stdout.flush()
+                time.sleep(30)
+            """)
+            scan._CANCEL.clear()
+            proc = scan._spawn([script], {"PATH": "/usr/bin", "LC_ALL": "C"}, subprocess.DEVNULL)
+            try:
+                ready, _, _ = select.select([proc.stdout], [], [], 2)
+                self.assertTrue(ready)
+                self.assertEqual(os.read(proc.stdout.fileno(), 16), b"ready\n")
+                self.assertIsNone(proc.poll())
+                started = time.monotonic()
+                scan._on_stop(signal.SIGTERM, None)
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertIsNotNone(proc.poll())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(proc.pid, 0)
+            finally:
+                scan._untrack(proc)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+
+    def test_run_capped_stops_when_cancelled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = write_script(Path(tmp), "linger", """\
+                #!/usr/bin/python3 -I
+                import signal, sys, time
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                sys.stdout.write("ready\\n")
+                sys.stdout.flush()
+                time.sleep(30)
+            """)
+            scan._CANCEL.clear()
+            holder = {}
+
+            def run():
+                holder["result"] = scan.run_capped([script], 10, 1024)
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            deadline = time.monotonic() + 2
+            while not scan._LIVE and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(scan._LIVE)
+            started = time.monotonic()
+            scan._on_stop(signal.SIGTERM, None)
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertLess(time.monotonic() - started, 2)
+            code, _out, _err = holder["result"]
+            self.assertEqual(code, 124)
+            self.assertEqual(scan._LIVE, [])
+            scan._CANCEL.clear()
+            code, _out, _err = scan.run_capped(["/usr/bin/true"], 2, 64)
+            self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":
