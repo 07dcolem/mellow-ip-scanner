@@ -458,9 +458,59 @@ class HotkeyTests(unittest.TestCase):
             finally:
                 os.close(directory)
 
+    def test_a_save_during_rollback_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                name = "bindings.lua"
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
+                os.write(fd, b"-- current\n")
+                os.close(fd)
+                real = scan._exchange_names
+                state = {"n": 0}
+
+                def plant(dirfd, payload):
+                    token = os.urandom(4).hex()
+                    planted = ".editor.%s" % token
+                    out = os.open(
+                        planted, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o644, dir_fd=dirfd,
+                    )
+                    os.write(out, payload)
+                    os.close(out)
+                    os.rename(planted, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+
+                def save_during_rollback(dirfd, src, dst):
+                    state["n"] += 1
+                    if state["n"] == 1:
+                        plant(dirfd, b"-- newer before publish\n")
+                    elif state["n"] == 2:
+                        plant(dirfd, b"-- newest during rollback\n")
+                    return real(dirfd, src, dst)
+
+                scan._exchange_names = save_during_rollback
+                try:
+                    self.assertFalse(scan.replace_if_current(
+                        directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
+                    ))
+                finally:
+                    scan._exchange_names = real
+                blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
+                self.assertEqual(blob, b"-- newest during rollback\n")
+                found = {}
+                for entry in os.listdir(tmp):
+                    with open(os.path.join(tmp, entry), "rb") as handle:
+                        found[entry] = handle.read()
+                self.assertIn(b"-- newest during rollback\n", found.values())
+                self.assertIn(b"-- newer before publish\n", found.values())
+                self.assertNotIn(b"-- current\nplus\n", found.values())
+            finally:
+                os.close(directory)
+
 
 class CancelTests(unittest.TestCase):
     def tearDown(self):
+        scan._CANCELLED = False
         scan._CANCEL.clear()
         scan._STOP_EVENT = None
         scan._reap_tracked()
@@ -486,6 +536,10 @@ class CancelTests(unittest.TestCase):
                 self.assertIsNone(proc.poll())
                 started = time.monotonic()
                 scan._on_stop(signal.SIGTERM, None)
+                self.assertLess(time.monotonic() - started, 0.05)
+                deadline = time.monotonic() + 2
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
                 self.assertLess(time.monotonic() - started, 2)
                 self.assertIsNotNone(proc.poll())
                 with self.assertRaises(ProcessLookupError):
@@ -526,9 +580,57 @@ class CancelTests(unittest.TestCase):
             code, _out, _err = holder["result"]
             self.assertEqual(code, 124)
             self.assertEqual(scan._LIVE, [])
+            scan._CANCELLED = False
             scan._CANCEL.clear()
             code, _out, _err = scan.run_capped(["/usr/bin/true"], 2, 64)
             self.assertEqual(code, 0)
+
+    def test_stop_handler_does_not_take_the_live_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = write_script(Path(tmp), "linger", """\
+                #!/usr/bin/python3 -I
+                import signal, sys, time
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                sys.stdout.write("ready\\n")
+                sys.stdout.flush()
+                time.sleep(30)
+            """)
+            scan._CANCELLED = False
+            scan._CANCEL.clear()
+            proc = scan._spawn([script], {"PATH": "/usr/bin", "LC_ALL": "C"}, subprocess.DEVNULL)
+            try:
+                ready, _, _ = select.select([proc.stdout], [], [], 2)
+                self.assertTrue(ready)
+                self.assertEqual(os.read(proc.stdout.fileno(), 16), b"ready\n")
+                box = {}
+
+                def call():
+                    started = time.monotonic()
+                    scan._on_stop(signal.SIGTERM, None)
+                    box["dt"] = time.monotonic() - started
+
+                scan._LIVE_LOCK.acquire()
+                try:
+                    worker = threading.Thread(target=call)
+                    worker.start()
+                    worker.join(0.2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertLess(box["dt"], 0.1)
+                    time.sleep(0.05)
+                    self.assertIsNone(proc.poll())
+                finally:
+                    scan._LIVE_LOCK.release()
+                deadline = time.monotonic() + 2
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertIsNotNone(proc.poll())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(proc.pid, 0)
+            finally:
+                scan._untrack(proc)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
 
 
 if __name__ == "__main__":

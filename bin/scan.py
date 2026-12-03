@@ -237,12 +237,20 @@ def magic_packet(mac):
 
 
 # Children run in their own sessions, so killing this process does not reach
-# them. SIGTERM reaps every live session before the shell's SIGKILL backstop.
+# them. The signal handler only records the cancel and wakes a thread. That
+# thread is what stops the sessions. The handler must not take _LIVE_LOCK:
+# the thread that received the signal may already hold it.
 _CANCEL = threading.Event()
+_CANCELLED = False
 _STOP_EVENT = None
 _LIVE = []
 _LIVE_LOCK = threading.Lock()
 _CANCEL_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+_WAKE_R, _WAKE_W = os.pipe()
+os.set_inheritable(_WAKE_R, False)
+os.set_inheritable(_WAKE_W, False)
+os.set_blocking(_WAKE_R, False)
+os.set_blocking(_WAKE_W, False)
 _RENAME_EXCHANGE = 2
 _LIBC = ctypes.CDLL(None, use_errno=True)
 _LIBC.renameat2.argtypes = (
@@ -252,7 +260,7 @@ _LIBC.renameat2.restype = ctypes.c_int
 
 
 def _stopping():
-    if _CANCEL.is_set():
+    if _CANCELLED or _CANCEL.is_set():
         return True
     event = _STOP_EVENT
     return event is not None and event.is_set()
@@ -331,18 +339,50 @@ def _reap_tracked():
     _reap_procs(procs)
 
 
+def _drain_wake():
+    while True:
+        try:
+            chunk = os.read(_WAKE_R, 256)
+        except BlockingIOError:
+            return
+        except OSError:
+            return
+        if not chunk:
+            return
+
+
+def _reaper_main():
+    """Stop tracked sessions after a cancel. This is not the signal handler."""
+    while True:
+        try:
+            select.select([_WAKE_R], [], [], None)
+        except (OSError, ValueError):
+            return
+        _drain_wake()
+        if not _CANCELLED:
+            continue
+        event = _STOP_EVENT
+        if event is not None:
+            event.set()
+        _CANCEL.set()
+        _reap_tracked()
+        # A spawn that had the signal blocked can append after the snapshot.
+        time.sleep(0.05)
+        if _CANCELLED:
+            _reap_tracked()
+
+
 def _on_stop(_signum, _frame):
-    event = _STOP_EVENT
-    if event is not None:
-        event.set()
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
+    """Record cancel without taking a lock or waiting on a child."""
+    global _CANCELLED
+    _CANCELLED = True
     try:
-        with _LIVE_LOCK:
-            _CANCEL.set()
-            procs = [proc for proc in list(_LIVE) if proc.poll() is None]
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
-    _reap_procs(procs)
+        os.write(_WAKE_W, b"\x00")
+    except OSError:
+        pass
+
+
+threading.Thread(target=_reaper_main, name="mellow-reaper", daemon=True).start()
 
 
 def _close_streams(proc):
@@ -1342,45 +1382,71 @@ def _read_displaced(dirfd, name, limit):
         os.close(fd)
 
 
+def _unlink_matching(dirfd, name, ident):
+    """Unlink name only while it still refers to ident. Any other inode stays."""
+    if name is None or ident is None or _identity_or_none(dirfd, name) != ident:
+        return False
+    try:
+        os.unlink(name, dir_fd=dirfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _restore_published(dirfd, tmp, name, our_id):
-    """Put the displaced inode back when our file is still the one at name."""
-    if _identity_or_none(dirfd, name) != our_id:
+    """Move our inode off the published name without dropping another save.
+
+    The first swap runs only when the published inode is still ours. If that
+    swap parks a different file on the temporary name, one more swap puts
+    that file back on the published name. A third swap is not attempted.
+    """
+    if tmp is None or our_id is None or _identity_or_none(dirfd, name) != our_id:
         return
     try:
         _exchange_names(dirfd, tmp, name)
     except OSError:
         return
-    # A save that landed during the swap is sitting on the temporary name.
-    if _identity_or_none(dirfd, name) == our_id:
-        try:
-            _exchange_names(dirfd, tmp, name)
-        except OSError:
-            return
+    name_id = _identity_or_none(dirfd, name)
+    tmp_id = _identity_or_none(dirfd, tmp)
+    if tmp_id == our_id and name_id != our_id:
+        return
+    if name_id is None or tmp_id is None:
+        return
+    try:
+        _exchange_names(dirfd, tmp, name)
+    except OSError:
+        return
 
 
-def _drop_temp(dirfd, tmp, name, our_id):
-    """Remove the temporary when it is not the file currently published at name."""
-    if tmp is None or our_id is None:
+def _unlink_ours(dirfd, tmp, name, our_id):
+    """Delete the temporary only when it is the inode this update created.
+
+    Before that inode is recorded, the temporary name is still the exclusive
+    file this update created, so a failed write can remove it. After the
+    exchange, a temporary name that points at any other inode is left alone.
+    """
+    if tmp is None:
         return
     held = _identity_or_none(dirfd, tmp)
-    if held is None:
+    if held is None or held == _identity_or_none(dirfd, name):
         return
-    published = _identity_or_none(dirfd, name)
-    if held == published:
+    if our_id is not None and held != our_id:
         return
-    if held == our_id or published != our_id:
-        try:
-            os.unlink(tmp, dir_fd=dirfd)
-        except OSError:
-            pass
+    try:
+        os.unlink(tmp, dir_fd=dirfd)
+    except OSError:
+        pass
 
 
 def replace_if_current(dirfd, name, expected, data, limit):
     """Publish data only when the bytes we displace are still expected.
 
-    The directory lock keeps our own writers in order. The exchange is what
-    notices an editor or an Omarchy save: the inode that used to be at the
-    name is compared after the swap, and swapped back when it differs.
+    The directory lock keeps our own writers in order. The exchange notices
+    an editor or an Omarchy save. A different file is a failed update: it is
+    put back on the published name when our inode is the one in the way, and
+    cleanup deletes only the inode this function created.
     """
     if not isinstance(expected, bytes) or not isinstance(data, bytes):
         return False
@@ -1419,9 +1485,10 @@ def replace_if_current(dirfd, name, expected, data, limit):
             _exchange_names(dirfd, tmp, name)
         except FileNotFoundError:
             return False
-        displaced, _displaced_id = _read_displaced(dirfd, tmp, limit)
-        if displaced == expected and _identity_or_none(dirfd, name) == our_id:
-            os.unlink(tmp, dir_fd=dirfd)
+        displaced, displaced_id = _read_displaced(dirfd, tmp, limit)
+        if (displaced == expected and displaced_id is not None
+                and _identity_or_none(dirfd, name) == our_id
+                and _unlink_matching(dirfd, tmp, displaced_id)):
             tmp = None
             os.fsync(dirfd)
             return True
@@ -1430,10 +1497,7 @@ def replace_if_current(dirfd, name, expected, data, limit):
     finally:
         if write_fd >= 0:
             os.close(write_fd)
-        if tmp is not None and our_id is not None and _identity_or_none(dirfd, name) == our_id:
-            if _identity_or_none(dirfd, tmp) not in (None, our_id):
-                _restore_published(dirfd, tmp, name, our_id)
-        _drop_temp(dirfd, tmp, name, our_id)
+        _unlink_ours(dirfd, tmp, name, our_id)
         try:
             fcntl.flock(dirfd, fcntl.LOCK_UN)
         except OSError:

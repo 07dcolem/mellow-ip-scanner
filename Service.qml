@@ -726,8 +726,9 @@ Item {
         }
     }
 
-    // SIGTERM reaps the helper's child sessions. This kills the helper only
-    // if that process is still running after the grace period.
+    // SIGTERM only records the cancel. The helper then stops its child
+    // sessions from another thread. This kills the helper if it is still
+    // running after the grace period.
     Timer {
         id: scanKillTimer
         interval: 5000
