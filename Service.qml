@@ -37,6 +37,7 @@ Item {
     property string hotkeyState: ""
     property bool hotkeyPending: false
     property bool hotkeyDismissed: false
+    property bool hotkeyUpgradeStarted: false
     property var hosts: []
     property bool windowOpen: false
     property bool loadedOnce: false
@@ -397,6 +398,12 @@ Item {
                 hotkeyState = hotkey
             if (row.wrote === true)
                 statusLine = "hotkey-set"
+            // One shot. The status reply is the only message that carries
+            // upgrade, and the flag stops a second status from setting again.
+            if (row.upgrade === true && !hotkeyUpgradeStarted) {
+                hotkeyUpgradeStarted = true
+                run("hotkey-set", "")
+            }
             return
         }
     }

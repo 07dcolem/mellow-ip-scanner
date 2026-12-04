@@ -52,7 +52,7 @@ The user wants it for the same job as Angry IP Scanner: see live hosts, latency,
 ## Decisions locked with the user
 
 - Pop-out: bar click opens the `KeyboardPanel`. Inside it, `v` or Open full (v) opens a `FloatingWindow` titled Mellow IP Scan. The window has no global key. Closing either surface leaves the scan running.
-- Hotkey: the dropdown offers Super+Alt+N for the dropdown itself, only when that chord is free and the offer has not been dismissed. Nothing is written until `b` or Set Super+Alt+N (b). That creates `~/.local/state/default/hypr/helpers.lua` only when the path is absent, and does not write `~/.config/hypr/bindings.lua`. The file runs Omarchy's helpers, then adds the chord after config load only when Hyprland has not already registered it from any file or spelling. On the host list, `x` dismisses the offer, and the x beside it does the same. Removal does not delete the helpers file, an older bindings loader, or an older marked block.
+- Hotkey: the dropdown offers Super+Alt+N for the dropdown itself, only when that chord is free and the offer has not been dismissed. On a new install, nothing is written until `b` or Set Super+Alt+N (b). That creates `~/.local/state/default/hypr/helpers.lua` only when the path is absent, and does not write `~/.config/hypr/bindings.lua`. The file runs Omarchy's helpers, then adds the chord after config load only when Hyprland has not already registered it from any file, spelling, or physical keycode for the same key. An exact older marked block is left in place. The next hotkey check publishes the loader when that block is present and the helpers path is absent, so the direct bind follows the same rule. A helpers file that is not this loader is not replaced. On the host list, `x` dismisses the offer, and the x beside it does the same. Removal does not delete the helpers file, an older bindings loader, or an older marked block.
 - Vendor names: read `/usr/share/hwdata/oui.txt` only. No download, no bundled copy. A missing or rejected file leaves the vendor unknown.
 - Default ports, used only after the user turns checks on: 22, 80, 443, 445, 3389, 9100.
 - Rows: IP stays first. Name, latency, MAC, vendor, ports, and name source follow the Options order, and a column appears only when the row is wide enough. Fields that do not fit stay on the focused row. The list scrolls vertically only. Dead hosts are hidden until the user shows them.
@@ -142,7 +142,7 @@ README states:
 
 `omarchy plugin remove io.github.07dcolem.mellow-ip-scan`
 
-That removes the plugin directory and the bar entry the shell tracks. It does not delete `~/.local/state/mellow-ip-scan/` or `~/Downloads/mellow-ip-scan-*.csv` and `.txt`. Those stay until the user deletes those exact paths. The README lists them. There is no `rm -rf` uninstaller. The Super+Alt+N line, if the user added it, stays in their bindings until they remove that line.
+That removes the plugin directory and the bar entry the shell tracks. It does not delete `~/.local/state/mellow-ip-scan/` or `~/Downloads/mellow-ip-scan-*.csv` and `.txt`. Those stay until the user deletes those exact paths. The README lists them. There is no `rm -rf` uninstaller. The Super+Alt+N line, if it is already in the user's bindings, stays until they remove that line. Removal does not delete `~/.local/state/default/hypr/helpers.lua` or an older `~/.local/state/hypr/bindings.lua`.
 
 No daemon is left running: the helper is a child of the service and is killed on destruction and on plugin disable.
 

@@ -1267,15 +1267,23 @@ _MOD_BITS = {
     "META": 1 << 6,
     "MOD5": 1 << 7,
 }
-_CHORD_CHAIN = re.compile(
-    r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\+\s*[A-Za-z_][A-Za-z0-9_]*)+"
-)
+# code:N is a physical keycode. The word alternative must not swallow the
+# "code" prefix and leave the colon behind.
+_KEY_TOKEN = r"(?:[Cc][Oo][Dd][Ee]:\d+|[A-Za-z_][A-Za-z0-9_]*)"
+_CHORD_CHAIN = re.compile(_KEY_TOKEN + r"(?:\s*\+\s*" + _KEY_TOKEN + r")+")
+# None asks panel_keycodes() to resolve the layout. Tests inject a set.
+_PANEL_KEYCODES = None
+_DETECTED_KEYCODES = None
 # Helpers load before any bind. The chord is registered only after Hyprland
 # finishes the config, and only when no parsed bind already uses it.
+# A code: bind counts when that keycode is N on the layout Hyprland binds
+# against. The loader does not call Hyprland and does not open a keymap.
 PANEL_BIND_LUA = b"""-- mellow-ip-scan: begin
 -- Created only when this path is absent. It is never replaced.
 -- Omarchy's helpers run first. The chord is added after every other file
 -- has registered its binds, and only when that parsed chord is absent.
+-- A code: bind counts when its keycode is the N key. The code is chosen
+-- from the first layout, after Omarchy's non-Latin leading rule.
 local path = (os.getenv("OMARCHY_PATH") or "/usr/share/omarchy") .. "/default/hypr/helpers.lua"
 dofile(path)
 local seen = {}
@@ -1294,15 +1302,105 @@ hl.bind = function(keys, dispatcher, opts)
   return bind
 end
 local MOD = 72
+local NON_LATIN = {
+  af = true, am = true, ara = true, bd = true, bg = true, by = true, et = true,
+  ge = true, gr = true, il = true, ["in"] = true, iq = true, ir = true,
+  kg = true, kh = true, kz = true, la = true, lk = true, mk = true, mm = true,
+  mn = true, mv = true, np = true, rs = true, ru = true, sy = true, th = true,
+  tj = true, ua = true,
+}
+local NON_LATIN_US = { chr = true, rus = true }
+local N_CODE = {
+  dvorak = 46, ["dvorak-intl"] = 46, ["dvorak-classic"] = 46,
+  ["dvorak-alt-intl"] = 46, colemak = 44, colemak_dh = 44, workman = 44,
+}
+local function csv(text)
+  local items = {}
+  for item in string.gmatch(tostring(text) .. ",", "([^,]*),") do
+    items[#items + 1] = item
+  end
+  return items
+end
+local function resolved_n_keycode()
+  local layout, variant = "us", ""
+  local ok, keyboard = pcall(require, "default.hypr.keyboard")
+  if ok and type(keyboard) == "table" and type(keyboard.selected) == "function" then
+    local selected = keyboard.selected()
+    if type(selected) == "table" then
+      layout = selected.XKBLAYOUT or "us"
+      variant = selected.XKBVARIANT or ""
+    end
+  end
+  local layouts = csv(layout)
+  local variants = csv(variant)
+  local first = layouts[1] or "us"
+  local first_variant = variants[1] or ""
+  if NON_LATIN[first] then
+    local us_variant = ""
+    local us_index = nil
+    local index = 1
+    while index <= #layouts do
+      if layouts[index] == "us" and NON_LATIN_US[variants[index] or ""] ~= true then
+        us_variant = variants[index] or ""
+        us_index = index
+        break
+      end
+      index = index + 1
+    end
+    if us_index ~= nil then
+      table.remove(layouts, us_index)
+      if variants[us_index] ~= nil then
+        table.remove(variants, us_index)
+      end
+    end
+    table.insert(layouts, 1, "us")
+    table.insert(variants, 1, us_variant)
+    first = "us"
+    first_variant = us_variant
+  end
+  if (first == "us" or first == "") and NON_LATIN_US[first_variant] == true then
+    return 0
+  end
+  return N_CODE[first_variant] or 57
+end
+local n_key = resolved_n_keycode()
+local function last_token(text)
+  local last = nil
+  for part in string.gmatch(text, "[^+]+") do
+    last = string.match(part, "^%s*(.-)%s*$")
+  end
+  return last
+end
 local function chord_taken()
   local index = 1
   while index <= #seen do
     local bind = seen[index]
-    local key = bind.key
     local submap = bind.submap
-    if type(key) == "string" and string.upper(key) == "N" and bind.modmask == MOD
-        and (submap == nil or submap == "") and bind.mouse ~= true then
-      return true
+    if bind.modmask == MOD and (submap == nil or submap == "") and bind.mouse ~= true then
+      local key = bind.key
+      if type(key) == "string" and string.upper(key) == "N" then
+        return true
+      end
+      local code = bind.keycode
+      if n_key ~= 0 and type(code) == "number" and code == n_key and code ~= 0 then
+        return true
+      end
+      local shown = bind.display_key
+      if type(shown) ~= "string" or shown == "" then
+        shown = ""
+      end
+      local token = last_token(shown)
+      if type(token) == "string" then
+        local upper = string.upper(token)
+        if upper == "N" then
+          return true
+        end
+        local digits = string.match(upper, "^CODE:(%d+)$")
+        local number = tonumber(digits or "") or 0
+        if n_key ~= 0 and number == n_key and number ~= 0 then
+          return true
+        end
+      end
     end
     index = index + 1
   end
@@ -1324,10 +1422,22 @@ end)
 """
 
 
+def _token_is_n(token, codes):
+    """True for the N keysym or a code: bind of that physical key. Keycode 0 is not."""
+    if token == "N":
+        return True
+    match = re.fullmatch(r"CODE:(\d+)", token)
+    if not match:
+        return False
+    number = int(match.group(1))
+    return number != 0 and number in codes
+
+
 def _chain_is_panel_chord(chain):
     """True when a + chain is the panel chord in any Hyprland modifier spelling."""
     mask = 0
     key = None
+    codes = panel_keycodes()
     for part in chain.split("+"):
         token = part.strip().upper()
         if not token:
@@ -1336,7 +1446,7 @@ def _chain_is_panel_chord(chain):
         if key is not None:
             return False
         if bit is None:
-            key = token
+            key = "N" if _token_is_n(token, codes) else token
             continue
         mask |= bit
     return key == "N" and mask == PANEL_CHORD_MASK
@@ -1346,16 +1456,37 @@ def _line_names_panel_chord(line):
     return any(_chain_is_panel_chord(chain) for chain in _CHORD_CHAIN.findall(line))
 
 
-def _chord_lines(text):
+def _marker_span(lines):
+    """Return exact and the body index, none, or broken."""
+    begins = [index for index, line in enumerate(lines) if line == HOTKEY_BEGIN]
+    ends = [index for index, line in enumerate(lines) if line == HOTKEY_END]
+    if len(begins) != len(ends) or len(begins) > 1:
+        return "broken", None
+    if not begins:
+        return "none", None
+    begin = begins[0]
+    if ends[0] != begin + 2 or lines[begin + 1] != HOTKEY_BODY:
+        return "broken", None
+    return "exact", begin + 1
+
+
+def _outside_chords(lines, body_index):
     count = 0
-    for line in text.splitlines():
+    for index, line in enumerate(lines):
+        if index == body_index:
+            continue
         if _line_names_panel_chord(line):
             count += 1
     return count
 
 
 def classify_bindings(text):
-    """Return free, ours, taken, or broken. broken refuses to write."""
+    """Return free, ours, taken, or broken. broken refuses to publish.
+
+    One exact marked block and no other chord is ours. A personal chord
+    beside that exact block is taken, so the loader can still swallow the
+    direct bind. A block that is not the exact three lines stays broken.
+    """
     if not isinstance(text, str) or "\x00" in text:
         return "broken"
     try:
@@ -1365,16 +1496,15 @@ def classify_bindings(text):
     if size > MAX_BINDINGS:
         return "broken"
     lines = text.splitlines()
-    begins = [index for index, line in enumerate(lines) if line == HOTKEY_BEGIN]
-    ends = [index for index, line in enumerate(lines) if line == HOTKEY_END]
-    if len(begins) != len(ends) or len(begins) > 1:
+    kind, body = _marker_span(lines)
+    if kind == "broken":
         return "broken"
-    chords = _chord_lines(text)
-    if len(begins) == 1:
-        if ends[0] != begins[0] + 2 or lines[begins[0] + 1] != HOTKEY_BODY or chords != 1:
-            return "broken"
+    outside = _outside_chords(lines, body)
+    if kind == "exact":
+        if outside:
+            return "taken"
         return "ours"
-    if chords:
+    if outside:
         return "taken"
     return "free"
 
@@ -1475,6 +1605,145 @@ def publish_absent(dirfd, name, data):
                 pass
 
 
+class _XkbRuleNames(ctypes.Structure):
+    _fields_ = [
+        ("rules", ctypes.c_char_p),
+        ("model", ctypes.c_char_p),
+        ("layout", ctypes.c_char_p),
+        ("variant", ctypes.c_char_p),
+        ("options", ctypes.c_char_p),
+    ]
+
+
+def _option_string(blob):
+    try:
+        text = blob.decode("utf-8", "strict")
+    except UnicodeError:
+        raise ScanError("could not read keybindings")
+    for line in text.splitlines():
+        if line.startswith("str:"):
+            return line[4:].strip()
+    raise ScanError("could not read keybindings")
+
+
+def _xkb_n_keycodes(layout, variant):
+    """Level-1 keycodes whose keysym is n. Keycode 0 and NoSymbol are omitted."""
+    lib = ctypes.CDLL("libxkbcommon.so.0")
+    lib.xkb_context_new.argtypes = [ctypes.c_int]
+    lib.xkb_context_new.restype = ctypes.c_void_p
+    lib.xkb_context_unref.argtypes = [ctypes.c_void_p]
+    lib.xkb_keymap_new_from_names.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(_XkbRuleNames), ctypes.c_int,
+    ]
+    lib.xkb_keymap_new_from_names.restype = ctypes.c_void_p
+    lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+    lib.xkb_keymap_min_keycode.argtypes = [ctypes.c_void_p]
+    lib.xkb_keymap_min_keycode.restype = ctypes.c_uint
+    lib.xkb_keymap_max_keycode.argtypes = [ctypes.c_void_p]
+    lib.xkb_keymap_max_keycode.restype = ctypes.c_uint
+    lib.xkb_state_new.argtypes = [ctypes.c_void_p]
+    lib.xkb_state_new.restype = ctypes.c_void_p
+    lib.xkb_state_unref.argtypes = [ctypes.c_void_p]
+    lib.xkb_state_key_get_one_sym.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    lib.xkb_state_key_get_one_sym.restype = ctypes.c_uint32
+    lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.xkb_keysym_from_name.restype = ctypes.c_uint32
+    context = lib.xkb_context_new(0)
+    if not context:
+        raise ScanError("could not read keybindings")
+    try:
+        names = _XkbRuleNames(
+            b"evdev", b"pc105",
+            (layout or "us").encode("ascii", "strict"),
+            variant.encode("ascii", "strict"),
+            b"",
+        )
+        keymap = lib.xkb_keymap_new_from_names(context, ctypes.byref(names), 0)
+        if not keymap:
+            raise ScanError("could not read keybindings")
+        try:
+            state = lib.xkb_state_new(keymap)
+            if not state:
+                raise ScanError("could not read keybindings")
+            try:
+                # XKB_KEYSYM_CASE_INSENSITIVE is bit 0. NoSymbol is 0.
+                symbol = lib.xkb_keysym_from_name(b"n", 1)
+                if symbol == 0:
+                    raise ScanError("could not read keybindings")
+                found = set()
+                code = lib.xkb_keymap_min_keycode(keymap)
+                limit = min(lib.xkb_keymap_max_keycode(keymap), 255)
+                while code <= limit:
+                    if code != 0 and lib.xkb_state_key_get_one_sym(state, code) == symbol:
+                        found.add(int(code))
+                    code += 1
+                return found
+            finally:
+                lib.xkb_state_unref(state)
+        finally:
+            lib.xkb_keymap_unref(keymap)
+    finally:
+        lib.xkb_context_unref(context)
+
+
+def _detect_n_keycodes():
+    """Keycodes Hyprland will treat as N. getoption is already the first layout.
+
+    A failed lookup falls back to 57 only for an empty or US layout with no
+    variant. Any other failure matches no code, so a webcam bind is not the chord.
+    """
+    layout = "us"
+    variant = ""
+    try:
+        layout = _option_string(_hyprctl(["getoption", "input:kb_layout"], 5, 65536)).split(",")[0].strip()
+        variant = _option_string(_hyprctl(["getoption", "input:kb_variant"], 5, 65536)).split(",")[0].strip()
+    except ScanError:
+        return {57}
+    try:
+        found = _xkb_n_keycodes(layout or "us", variant)
+    except (OSError, ScanError, UnicodeError, AttributeError):
+        if layout in ("", "us") and variant == "":
+            return {57}
+        return set()
+    found.discard(0)
+    if not found and layout in ("", "us") and variant == "":
+        return {57}
+    return found
+
+
+def panel_keycodes():
+    global _DETECTED_KEYCODES
+    if _PANEL_KEYCODES is not None:
+        return _PANEL_KEYCODES
+    if _DETECTED_KEYCODES is None:
+        _DETECTED_KEYCODES = _detect_n_keycodes()
+    return _DETECTED_KEYCODES
+
+
+def _row_is_personal_panel_chord(row):
+    if not isinstance(row, dict) or row.get("mouse") is True:
+        return False
+    mask = row.get("modmask")
+    if isinstance(mask, bool) or not isinstance(mask, int) or mask != PANEL_CHORD_MASK:
+        return False
+    submap = row.get("submap")
+    if submap not in ("", None):
+        return False
+    description = row.get("description")
+    key = row.get("key")
+    codes = panel_keycodes()
+    if isinstance(key, str):
+        token = key.strip().split("+")[-1].strip().upper()
+        if token == "N":
+            return description != "Mellow IP Scan"
+        if _token_is_n(token, codes) and token != "N":
+            return True
+    code = row.get("keycode")
+    if isinstance(code, bool) or not isinstance(code, int):
+        return False
+    return code != 0 and code in codes
+
+
 def binds_include_panel_chord(blob):
     try:
         rows = json.loads(blob)
@@ -1482,27 +1751,80 @@ def binds_include_panel_chord(blob):
         raise ScanError("could not read keybindings")
     if not isinstance(rows, list):
         raise ScanError("could not read keybindings")
-    for row in rows:
-        if not isinstance(row, dict) or row.get("mouse") is True:
+    return any(_row_is_personal_panel_chord(row) for row in rows)
+
+
+def _bind_text_blocks(text):
+    blocks = []
+    header = None
+    fields = {}
+
+    def flush():
+        nonlocal header, fields
+        if header is not None:
+            blocks.append((header, fields))
+        header = None
+        fields = {}
+
+    for line in text.splitlines():
+        if line.startswith("bind"):
+            flush()
+            header = line.strip()
+            fields = {}
+        elif header is not None and ":" in line:
+            name, value = line.strip().split(":", 1)
+            fields[name.strip()] = value.strip()
+        elif line.strip() == "":
+            flush()
+    flush()
+    return blocks
+
+
+def binds_text_include_panel_chord(blob):
+    """True when `hyprctl binds` text shows a personal Super+Alt+N chord.
+
+    JSON omits the display key, and a Lua code: bind reports keycode 0 there.
+    The text form prints that display key. Mouse binds carry an m flag.
+    The scanner's own keysym bind is not a personal chord. A code: bind is.
+    """
+    if not isinstance(blob, (bytes, bytearray)):
+        raise ScanError("could not read keybindings")
+    try:
+        text = blob.decode("utf-8", "strict")
+    except UnicodeError:
+        raise ScanError("could not read keybindings")
+    codes = panel_keycodes()
+    for header, fields in _bind_text_blocks(text):
+        if not header.startswith("bind"):
             continue
-        key = row.get("key")
-        mask = row.get("modmask")
-        if not isinstance(key, str) or key.upper() != "N":
+        if "m" in header[4:]:
             continue
-        if isinstance(mask, bool) or not isinstance(mask, int) or mask != PANEL_CHORD_MASK:
+        if fields.get("modmask") != str(PANEL_CHORD_MASK):
             continue
-        submap = row.get("submap")
-        if submap in ("", None):
+        if fields.get("submap", "") != "":
+            continue
+        key_line = fields.get("key", "")
+        token = key_line.split("+")[-1].strip().upper() if key_line else ""
+        description = fields.get("description", "")
+        if token == "N":
+            if description != "Mellow IP Scan":
+                return True
+        elif _token_is_n(token, codes):
             return True
+        code_text = fields.get("keycode", "")
+        if code_text.isdigit():
+            number = int(code_text)
+            if number != 0 and number in codes:
+                return True
     return False
 
 
 def combine_hotkey(file_state, live_taken):
-    if file_state != "free":
-        return file_state
+    if file_state == "broken":
+        return "broken"
     if live_taken:
         return "taken"
-    return "free"
+    return file_state
 
 
 def read_shared(dirfd, name, limit):
@@ -1553,19 +1875,33 @@ def _hyprctl(args, timeout, limit):
 
 
 def live_panel_chord():
-    return binds_include_panel_chord(_hyprctl(["binds", "-j"], 5, 1024 * 1024))
+    return binds_text_include_panel_chord(_hyprctl(["binds"], 5, 1024 * 1024))
+
+
+def _bindings_text(config_dirfd):
+    loaded = read_shared(config_dirfd, BINDINGS_NAME, MAX_BINDINGS)
+    if loaded is None:
+        return None
+    blob, _mode = loaded
+    try:
+        return blob.decode("utf-8", "strict")
+    except UnicodeError:
+        return None
 
 
 def _bindings_file_state(config_dirfd):
-    loaded = read_shared(config_dirfd, BINDINGS_NAME, MAX_BINDINGS)
-    if loaded is None:
-        return "broken"
-    blob, _mode = loaded
-    try:
-        text = blob.decode("utf-8", "strict")
-    except UnicodeError:
+    text = _bindings_text(config_dirfd)
+    if text is None:
         return "broken"
     return classify_bindings(text)
+
+
+def _exact_legacy(config_dirfd):
+    text = _bindings_text(config_dirfd)
+    if text is None or "\x00" in text:
+        return False
+    kind, _body = _marker_span(text.splitlines())
+    return kind == "exact"
 
 
 def _state_bind_kind(state_dirfd):
@@ -1587,31 +1923,58 @@ def _state_bind_kind(state_dirfd):
 def install_panel_bind(config_dirfd, state_dirfd, write):
     """Publish the helpers loader only when its name is absent.
 
-    ~/.config/hypr/bindings.lua is read and never written. A legacy marked
-    block still counts as ours. An existing helpers file that is not this
-    loader is left in place.
+    ~/.config/hypr/bindings.lua is read and never written. An exact legacy
+    block is not a reason to skip the loader: the direct bind has to pass
+    through the same precedence check. A personal chord with no legacy block
+    does not publish. An existing helpers file that is not this loader is
+    left in place.
     """
     file_state = _bindings_file_state(config_dirfd)
     if file_state == "broken":
         return "broken", False
-    if file_state == "ours":
-        return "ours", False
-    if file_state == "taken":
-        return "taken", False
+    legacy = _exact_legacy(config_dirfd)
     kind = _state_bind_kind(state_dirfd)
-    if kind == "ours":
-        return "ours", False
     if kind == "other":
         return "broken", False
+    if kind == "ours":
+        if file_state == "free":
+            return "ours", False
+        return file_state, False
     if not write:
-        return "free", False
+        return file_state, False
+    if not legacy and file_state != "free":
+        return file_state, False
     if state_dirfd is None:
         return "broken", False
     if publish_absent(state_dirfd, BIND_STATE_NAME, PANEL_BIND_LUA):
-        return "ours", True
+        if file_state == "free":
+            return "ours", True
+        return file_state, True
     if _state_bind_kind(state_dirfd) == "ours":
-        return "ours", False
+        if file_state == "free":
+            return "ours", False
+        return file_state, False
     return "broken", False
+
+
+def legacy_loader_upgrade(home):
+    """True when the listed direct bind is present and this loader is absent.
+
+    Status reports that. It does not publish. A helpers file that is not
+    this loader stays absent from the flag, so nothing tries to replace it.
+    """
+    config = open_dir_chain(home, BINDINGS_DIR, lock_leaf=False, create=False)
+    try:
+        if not _exact_legacy(config):
+            return False
+        state_fd = _open_state_dir(home, False)
+        try:
+            return _state_bind_kind(state_fd) == "absent"
+        finally:
+            if state_fd is not None:
+                os.close(state_fd)
+    finally:
+        os.close(config)
 
 
 def _open_state_dir(home, create):
@@ -1640,16 +2003,18 @@ def panel_hotkey(home, write):
                 os.close(state_fd)
         if file_state == "broken":
             return "broken", False
+        legacy = _exact_legacy(config)
         try:
             live = live_panel_chord()
         except ScanError:
             if write:
                 return "broken", False
             raise
-        if file_state == "ours":
-            return "ours", False
         observed = combine_hotkey(file_state, live)
-        if observed != "free" or not write:
+        # A personal chord with no legacy block does not need the loader.
+        # An exact legacy block does: its direct bind is otherwise outside
+        # the precedence check. Status (write False) never publishes.
+        if not write or (observed != "free" and not legacy) or (live and not legacy):
             return observed, False
         # Hyprland was queried above. Read the files again before creating
         # anything, so a save during that wait is the file that is kept.
@@ -1661,12 +2026,12 @@ def panel_hotkey(home, write):
             if state_fd is not None:
                 os.close(state_fd)
         if not wrote:
-            return new_state, False
+            return combine_hotkey(new_state, live), False
         _hyprctl(["reload"], 8, 65536)
         after = _hyprctl(["configerrors"], 5, 65536)
         if before.strip() != after.strip():
             raise ScanError("hyprland reported new config errors")
-        return new_state, True
+        return combine_hotkey(new_state, live), True
     finally:
         os.close(config)
 
@@ -1728,7 +2093,10 @@ def main(argv):
             emit({"t": "tools", "missing": ",".join(tool_gaps())})
         elif verb == "hotkey-status":
             state, _wrote = panel_hotkey(home, False)
-            emit({"t": "hotkey", "state": state})
+            payload = {"t": "hotkey", "state": state}
+            if state in ("ours", "taken") and legacy_loader_upgrade(home):
+                payload["upgrade"] = True
+            emit(payload)
         elif verb == "hotkey-set":
             state, wrote = panel_hotkey(home, True)
             emit({"t": "hotkey", "state": state, "wrote": wrote is True})

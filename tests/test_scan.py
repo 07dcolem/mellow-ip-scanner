@@ -294,6 +294,13 @@ class ToolTests(unittest.TestCase):
 
 
 class HotkeyTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_codes = scan._PANEL_KEYCODES
+        scan._PANEL_KEYCODES = {57}
+
+    def tearDown(self):
+        scan._PANEL_KEYCODES = self._saved_codes
+
     def test_legacy_block_is_ours_and_the_loader_waits_for_parsed_binds(self):
         self.assertEqual(scan.classify_bindings(scan.HOTKEY_BLOCK), "ours")
         lua = scan.PANEL_BIND_LUA.decode("ascii")
@@ -301,10 +308,17 @@ class HotkeyTests(unittest.TestCase):
         self.assertEqual(lua.count("o.bind("), 1)
         self.assertIn('hl.on("config.reloaded"', lua)
         self.assertIn('panel = "io.github.07dcolem.mellow-ip-scan"', lua)
+        self.assertIn("display_key", lua)
+        self.assertIn("keycode", lua)
         self.assertNotIn("string.find", lua)
         self.assertNotIn("io.open", lua)
+        self.assertNotIn("io.popen", lua)
+        self.assertNotIn("hyprctl", lua)
         self.assertNotIn("toggleWindow", lua)
         self.assertNotIn("\x00", lua)
+        qml = (ROOT / "Service.qml").read_text(encoding="utf-8")
+        self.assertIn("hotkeyUpgradeStarted", qml)
+        self.assertIn("row.upgrade === true", qml)
 
     def test_refuses_a_taken_or_edited_block(self):
         self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + N", "Other", "true")\n'), "taken")
@@ -318,18 +332,117 @@ class HotkeyTests(unittest.TestCase):
         self.assertEqual(scan.classify_bindings(mutated), "broken")
         self.assertEqual(scan.classify_bindings("plain\n"), "free")
 
-    def test_live_chord_does_not_override_our_block(self):
+    def test_a_physical_keycode_for_n_is_taken_and_other_codes_are_not(self):
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:57", "Personal", "true")\n'), "taken")
+        self.assertEqual(scan.classify_bindings('o.bind("ALT + SUPER + code:57", "Personal", "true")\n'), "taken")
+        self.assertEqual(scan.classify_bindings("-- SUPER + ALT + code:57\n"), "taken")
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:34", "Webcam", "true")\n'), "free")
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:10", "Workspace", "true")\n'), "free")
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + SHIFT + ALT + code:57", "Other", "true")\n'), "free")
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:0", "Zero", "true")\n'), "free")
+        self.assertEqual(
+            scan.classify_bindings(scan.HOTKEY_BLOCK + 'o.bind("SUPER + ALT + code:57", "Personal", "true")\n'),
+            "taken",
+        )
+        self.assertEqual(
+            scan.classify_bindings(scan.HOTKEY_BLOCK + 'o.bind("SUPER + ALT + code:34", "Webcam", "true")\n'),
+            "ours",
+        )
+        scan._PANEL_KEYCODES = {0, 57}
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:0", "Zero", "true")\n'), "free")
+        scan._PANEL_KEYCODES = {46}
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:46", "Dvorak", "true")\n'), "taken")
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + code:57", "UsKey", "true")\n'), "free")
+
+    def test_a_personal_live_chord_overrides_our_block(self):
         self.assertEqual(scan.combine_hotkey("free", True), "taken")
-        self.assertEqual(scan.combine_hotkey("ours", True), "ours")
+        self.assertEqual(scan.combine_hotkey("ours", True), "taken")
+        self.assertEqual(scan.combine_hotkey("taken", False), "taken")
+        self.assertEqual(scan.combine_hotkey("broken", True), "broken")
         self.assertEqual(scan.combine_hotkey("free", False), "free")
+        self.assertEqual(scan.combine_hotkey("ours", False), "ours")
         self.assertTrue(scan.binds_include_panel_chord(
             json.dumps([{"key": "N", "modmask": scan.PANEL_CHORD_MASK, "submap": ""}])
         ))
         self.assertFalse(scan.binds_include_panel_chord(
             json.dumps([{"key": "N", "modmask": 68, "submap": "", "description": "Network"}])
         ))
+        self.assertFalse(scan.binds_include_panel_chord(json.dumps([
+            {"key": "N", "modmask": scan.PANEL_CHORD_MASK, "submap": "", "description": "Mellow IP Scan"},
+        ])))
+        self.assertTrue(scan.binds_include_panel_chord(json.dumps([
+            {"key": "", "keycode": 57, "modmask": scan.PANEL_CHORD_MASK, "submap": ""},
+        ])))
+        self.assertFalse(scan.binds_include_panel_chord(json.dumps([
+            {"key": "", "keycode": 0, "modmask": scan.PANEL_CHORD_MASK, "submap": "", "description": "Webcam"},
+        ])))
+        self.assertFalse(scan.binds_include_panel_chord(json.dumps([
+            {"key": "", "keycode": 34, "modmask": scan.PANEL_CHORD_MASK, "submap": ""},
+        ])))
         with self.assertRaises(scan.ScanError):
             scan.binds_include_panel_chord(b"not-json")
+
+    def test_bind_text_sees_a_keycode_and_skips_our_keysym(self):
+        personal = (
+            "bind\n"
+            "\tmodmask: 72\n"
+            "\tsubmap: \n"
+            "\tkey: SUPER + ALT + code:57\n"
+            "\tkeycode: 0\n"
+            "\tdescription: Personal\n"
+            "\n"
+        )
+        webcam = (
+            "bindd\n"
+            "\tmodmask: 72\n"
+            "\tsubmap: \n"
+            "\tkey: SUPER + ALT + code:34\n"
+            "\tkeycode: 0\n"
+            "\tdescription: Make webcam overlay smaller\n"
+            "\n"
+        )
+        ours = (
+            "bind\n"
+            "\tmodmask: 72\n"
+            "\tsubmap: \n"
+            "\tkey: SUPER + ALT + N\n"
+            "\tkeycode: 0\n"
+            "\tdescription: Mellow IP Scan\n"
+            "\n"
+        )
+        mouse = (
+            "bindm\n"
+            "\tmodmask: 72\n"
+            "\tsubmap: \n"
+            "\tkey: N\n"
+            "\tkeycode: 0\n"
+            "\tdescription: Mouse\n"
+            "\n"
+        )
+        wrong = personal.replace("modmask: 72", "modmask: 68", 1)
+        field = (
+            "bind\n"
+            "\tmodmask: 72\n"
+            "\tsubmap: \n"
+            "\tkey: \n"
+            "\tkeycode: 57\n"
+            "\tdescription: Future\n"
+            "\n"
+        )
+        self.assertTrue(scan.binds_text_include_panel_chord(personal.encode()))
+        self.assertFalse(scan.binds_text_include_panel_chord(webcam.encode()))
+        self.assertFalse(scan.binds_text_include_panel_chord(ours.encode()))
+        self.assertFalse(scan.binds_text_include_panel_chord(mouse.encode()))
+        self.assertFalse(scan.binds_text_include_panel_chord(wrong.encode()))
+        self.assertTrue(scan.binds_text_include_panel_chord(field.encode()))
+        self.assertTrue(scan.binds_text_include_panel_chord((ours + personal).encode()))
+        self.assertEqual(scan._xkb_n_keycodes("us", ""), {57})
+        self.assertEqual(scan._xkb_n_keycodes("us", "dvorak"), {46})
+        self.assertEqual(scan._xkb_n_keycodes("us", "colemak"), {44})
+        self.assertEqual(scan._xkb_n_keycodes("fr", ""), {57})
+        self.assertNotIn(0, scan._xkb_n_keycodes("us", ""))
+        self.assertEqual(scan._option_string(b"str: us\nset: true\n"), "us")
+        self.assertEqual(scan._option_string(b"str: \nset: true\n"), "")
 
     def _bindings_home(self, tmp, text):
         home = Path(tmp)
@@ -599,10 +712,106 @@ class HotkeyTests(unittest.TestCase):
                 os.close(config)
                 os.close(state)
 
-    def _run_loader(self, scenario):
+    def _quiet_hypr(self, live):
+        real_live = scan.live_panel_chord
+        real_hypr = scan._hyprctl
+        scan.live_panel_chord = live
+        scan._hyprctl = lambda args, timeout, limit: b""
+        return real_live, real_hypr
+
+    def test_legacy_block_publishes_the_loader_without_writing_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = scan.HOTKEY_BLOCK.encode("utf-8")
+            home, bindings = self._bindings_home(tmp, saved)
+            before = bindings.stat().st_ino
+            real_live, real_hypr = self._quiet_hypr(lambda: False)
+            real_rename = os.rename
+            renamed = []
+
+            def record(*args, **kwargs):
+                renamed.append(args)
+                return real_rename(*args, **kwargs)
+
+            os.rename = record
+            try:
+                self.assertTrue(scan.legacy_loader_upgrade(str(home)))
+                quiet, wrote_quiet = scan.panel_hotkey(str(home), False)
+                self.assertEqual((quiet, wrote_quiet), ("ours", False))
+                self.assertFalse(self._loader(home).exists())
+                got, wrote = scan.panel_hotkey(str(home), True)
+                self.assertEqual((got, wrote), ("ours", True))
+                self.assertFalse(scan.legacy_loader_upgrade(str(home)))
+                loader = self._loader(home)
+                loader_inode = loader.stat().st_ino
+                again, wrote_again = scan.panel_hotkey(str(home), True)
+                self.assertEqual((again, wrote_again), ("ours", False))
+                self.assertEqual(loader.stat().st_ino, loader_inode)
+            finally:
+                os.rename = real_rename
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual(renamed, [])
+            self.assertEqual(bindings.read_bytes(), saved)
+            self.assertEqual(bindings.stat().st_ino, before)
+            self.assertEqual(self._loader(home).read_bytes(), scan.PANEL_BIND_LUA)
+
+    def test_legacy_block_plus_a_keycode_publishes_and_stays_taken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = scan.HOTKEY_BLOCK + 'o.bind("SUPER + ALT + code:57", "Personal", "true")\n'
+            home, bindings = self._bindings_home(tmp, saved.encode("utf-8"))
+            before = bindings.stat().st_ino
+            real_live, real_hypr = self._quiet_hypr(lambda: False)
+            try:
+                got, wrote = scan.panel_hotkey(str(home), True)
+            finally:
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual((got, wrote), ("taken", True))
+            self.assertEqual(bindings.read_bytes(), saved.encode("utf-8"))
+            self.assertEqual(bindings.stat().st_ino, before)
+            self.assertEqual(self._loader(home).read_bytes(), scan.PANEL_BIND_LUA)
+
+    def test_a_live_keycode_overrides_the_legacy_block_and_still_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = scan.HOTKEY_BLOCK.encode("utf-8")
+            home, bindings = self._bindings_home(tmp, saved)
+            before = bindings.stat().st_ino
+            real_live, real_hypr = self._quiet_hypr(lambda: True)
+            try:
+                got, wrote = scan.panel_hotkey(str(home), True)
+            finally:
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual((got, wrote), ("taken", True))
+            self.assertEqual(bindings.read_bytes(), saved)
+            self.assertEqual(bindings.stat().st_ino, before)
+            self.assertEqual(self._loader(home).read_bytes(), scan.PANEL_BIND_LUA)
+
+    def test_a_foreign_loader_is_not_replaced_when_the_legacy_block_is_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = scan.HOTKEY_BLOCK.encode("utf-8")
+            home, bindings = self._bindings_home(tmp, saved)
+            foreign = self._loader(home)
+            foreign.parent.mkdir(parents=True)
+            foreign.write_bytes(b"-- user module\n")
+            foreign.chmod(0o644)
+            before = foreign.stat().st_ino
+            real_live, real_hypr = self._quiet_hypr(lambda: False)
+            try:
+                got, wrote = scan.panel_hotkey(str(home), True)
+                self.assertFalse(scan.legacy_loader_upgrade(str(home)))
+            finally:
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual((got, wrote), ("broken", False))
+            self.assertEqual(foreign.read_bytes(), b"-- user module\n")
+            self.assertEqual(foreign.stat().st_ino, before)
+            self.assertEqual(bindings.read_bytes(), saved)
+
+    def _run_loader(self, scenario, layout="us", variant="", keys=""):
         lua = "/usr/bin/lua5.4" if os.path.exists("/usr/bin/lua5.4") else "/usr/bin/lua"
         script = r"""
-            package.path = "/usr/share/omarchy/?.lua;" .. package.path
+            package.path = (os.getenv("MELLOW_FAKE") or "") .. "/?.lua;/usr/share/omarchy/?.lua;" .. package.path
             local scenario = os.getenv("MELLOW_CASE")
             local registered = {}
             local handlers = {}
@@ -615,7 +824,7 @@ class HotkeyTests(unittest.TestCase):
             local function parse(keys)
               local mask, key = 0, nil
               for part in string.gmatch(keys, "[^+]+") do
-                local token = string.upper(string.gsub(part, "^%s*(.-)%s*$", "%1"))
+                local token = string.upper((string.gsub(part, "^%s*(.-)%s*$", "%1")))
                 local bit = MODS[token]
                 if bit then mask = mask + bit else key = token end
               end
@@ -635,8 +844,20 @@ class HotkeyTests(unittest.TestCase):
               local key, mask = parse(keys)
               local row = {
                 key = key, modmask = mask, description = opts and opts.description,
-                submap = "", mouse = false, display_key = keys,
+                submap = "", mouse = false, display_key = keys, keycode = 0,
               }
+              -- Hyprland stores code:N as an empty key and keycode 0. The
+              -- display string is the only place the code survives.
+              if string.match(key or "", "^CODE:%d+$") then
+                row.key = ""
+                row.keycode = 0
+                row.display_key = keys
+              end
+              if scenario == "keycode-field" then
+                row.key = ""
+                row.display_key = ""
+                row.keycode = 57
+              end
               registered[#registered + 1] = row
               return row
             end
@@ -659,8 +880,21 @@ class HotkeyTests(unittest.TestCase):
             elseif scenario == "old-loader" then
               o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
               o.bind("ALT + SUPER + N", "Personal", "true")
+            elseif scenario == "listed-only" then
+              o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
+            elseif scenario == "listed-code" then
+              o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
+              o.bind("SUPER + ALT + code:57", "Personal", "true")
+            elseif scenario == "later-code" then
+              hl.on("config.reloaded", function()
+                o.bind("SUPER + ALT + code:57", "After reload", "true")
+              end)
+            elseif scenario == "keycode-field" then
+              o.bind("SUPER + ALT + code:57", "Personal", "true")
             elseif scenario == "free" then
               o.bind("SUPER + ALT + M", "Something else", "true")
+            elseif scenario == "bind" then
+              o.bind(os.getenv("MELLOW_BIND"), "Personal", "true")
             else
               error("unknown case")
             end
@@ -679,9 +913,26 @@ class HotkeyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             loader = Path(tmp) / "helpers.lua"
             loader.write_bytes(scan.PANEL_BIND_LUA)
+            keyboard = Path(tmp) / "default" / "hypr"
+            keyboard.mkdir(parents=True)
+            (keyboard / "keyboard.lua").write_text(
+                "local keyboard = {}\n"
+                "function keyboard.selected()\n"
+                "  return {\n"
+                "    XKBLAYOUT = os.getenv(\"MELLOW_LAYOUT\") or \"us\",\n"
+                "    XKBVARIANT = os.getenv(\"MELLOW_VARIANT\") or \"\",\n"
+                "  }\n"
+                "end\n"
+                "return keyboard\n",
+                encoding="utf-8",
+            )
             env = os.environ.copy()
             env["MELLOW_CASE"] = scenario
             env["MELLOW_LOADER"] = str(loader)
+            env["MELLOW_FAKE"] = tmp
+            env["MELLOW_LAYOUT"] = layout
+            env["MELLOW_VARIANT"] = variant
+            env["MELLOW_BIND"] = keys
             env["OMARCHY_PATH"] = "/usr/share/omarchy"
             result = subprocess.run(
                 [lua, "-"], input=textwrap.dedent(script).encode("utf-8"),
@@ -696,6 +947,24 @@ class HotkeyTests(unittest.TestCase):
         self.assertEqual(self._run_loader("later-handler"), "mellow=0 personal=1")
         self.assertEqual(self._run_loader("old-loader"), "mellow=0 personal=1")
         self.assertEqual(self._run_loader("free"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("listed-only"), "mellow=1 personal=0")
+        self.assertEqual(self._run_loader("listed-code"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("later-code"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("keycode-field"), "mellow=0 personal=1")
+
+    def test_a_keycode_bind_follows_the_layout_table(self):
+        self.assertEqual(self._run_loader("bind", keys="SUPER + ALT + code:57"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", keys="ALT + SUPER + code:57"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", keys="SUPER + ALT + code:34"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", keys="SHIFT + SUPER + ALT + code:57"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "dvorak", "SUPER + ALT + code:46"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "dvorak", "SUPER + ALT + code:57"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "colemak", "SUPER + ALT + code:44"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "rus", "SUPER + ALT + code:57"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "ru", "dvorak", "SUPER + ALT + code:57"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "ru", "dvorak", "SUPER + ALT + code:46"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "ru,us", ",dvorak", "SUPER + ALT + code:46"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "ru,us", ",dvorak", "SUPER + ALT + code:57"), "mellow=1 personal=1")
 
 
 class CancelTests(unittest.TestCase):
