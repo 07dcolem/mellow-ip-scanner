@@ -3,14 +3,13 @@
 ## 0.1.3
 
 - Stopping a scan records the cancel in the signal handler and stops the ping, name-lookup, and port-check programs from another thread. The handler does not take the cleanup lock and does not wait on those programs.
-- A hotkey update that meets a newer `bindings.lua` fails and leaves that file in place. Cleanup deletes only the temporary inode this update created.
+- A hotkey update writes `bindings.lua` in place only when that inode still has the bytes just read. The file is not renamed. A newer save stays on that path and the update fails.
 - The dropdown is wide enough for the whole key line. `w wake` stays on screen.
 - In the host list, the selected row keeps the stronger fill. The row under the pointer uses the lighter hover fill, in the dropdown and the window.
 - In the full window, name, vendor, and ports grow to the longest value, then share the width that is left. Latency, MAC, and source stay as wide as a full value. Ports stays on its header until a host has an open port. The dropdown still hides a column that does not fit.
 - The filter text and latency lines have a label above the field. A faded example stays in an empty field until you type. Latency shows that example while the limit is off.
 - Options shows Set Super+Alt+N above the Range and ports label, in the dropdown and the window, while that chord is free. `b` sets it. That button has no hide control. Dismissing the offer under Open full does not hide it.
 - Stopping a scan terminates the ping, name-lookup, and port-check programs it started, including when those programs have no deadline of their own.
-- Publishing the hotkey block keeps a `bindings.lua` that changed before the new file is swapped in.
 
 ## 0.1.2
 

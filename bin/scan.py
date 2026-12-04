@@ -7,7 +7,6 @@ JSON lines on stdout. Addresses, MACs, and ports are checked again here
 before any program runs.
 """
 
-import ctypes
 import datetime
 import errno
 import fcntl
@@ -251,12 +250,6 @@ os.set_inheritable(_WAKE_R, False)
 os.set_inheritable(_WAKE_W, False)
 os.set_blocking(_WAKE_R, False)
 os.set_blocking(_WAKE_W, False)
-_RENAME_EXCHANGE = 2
-_LIBC = ctypes.CDLL(None, use_errno=True)
-_LIBC.renameat2.argtypes = (
-    ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
-)
-_LIBC.renameat2.restype = ctypes.c_int
 
 
 def _stopping():
@@ -1332,17 +1325,6 @@ def splice_hotkey_block(blob):
     return rendered
 
 
-def _exchange_names(dirfd, src, dst):
-    """Swap two names in one call. Both must already exist."""
-    rc = _LIBC.renameat2(dirfd, os.fsencode(src), dirfd, os.fsencode(dst), _RENAME_EXCHANGE)
-    if rc == 0:
-        return
-    err = ctypes.get_errno()
-    if err == errno.ENOENT:
-        raise FileNotFoundError(src)
-    raise OSError(err, os.strerror(err), src)
-
-
 def _identity_or_none(dirfd, name):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
@@ -1357,151 +1339,86 @@ def _identity_or_none(dirfd, name):
         os.close(fd)
 
 
-def _read_displaced(dirfd, name, limit):
-    """Bytes and identity of the inode now at name. None bytes means it cannot be compared."""
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
-    except OSError:
-        return None, None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None, None
-        os.set_blocking(fd, True)
-        blob = b""
-        while len(blob) <= limit:
-            chunk = os.read(fd, min(65536, limit + 1 - len(blob)))
-            if not chunk:
-                break
-            blob += chunk
-        identity = (info.st_dev, info.st_ino)
-        if len(blob) > limit:
-            return None, identity
-        return blob, identity
-    finally:
-        os.close(fd)
+def _read_fd(fd, limit):
+    os.lseek(fd, 0, os.SEEK_SET)
+    blob = b""
+    while len(blob) <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - len(blob)))
+        if not chunk:
+            break
+        blob += chunk
+    return blob
 
 
-def _unlink_matching(dirfd, name, ident):
-    """Unlink name only while it still refers to ident. Any other inode stays."""
-    if name is None or ident is None or _identity_or_none(dirfd, name) != ident:
+def _confirm_current(dirfd, fd, name, ident, expected, limit):
+    """True when name is still ident and that inode is still the expected bytes.
+
+    This is the last check before the first write. A false result means the
+    live file has not been modified.
+    """
+    if _identity_or_none(dirfd, name) != ident:
         return False
     try:
-        os.unlink(name, dir_fd=dirfd)
-    except FileNotFoundError:
-        return True
+        blob = _read_fd(fd, limit)
     except OSError:
         return False
-    return True
+    if len(blob) > limit or blob != expected:
+        return False
+    return _identity_or_none(dirfd, name) == ident
 
 
-def _restore_published(dirfd, tmp, name, our_id):
-    """Move our inode off the published name without dropping another save.
-
-    The first swap runs only when the published inode is still ours. If that
-    swap parks a different file on the temporary name, one more swap puts
-    that file back on the published name. A third swap is not attempted.
-    """
-    if tmp is None or our_id is None or _identity_or_none(dirfd, name) != our_id:
-        return
-    try:
-        _exchange_names(dirfd, tmp, name)
-    except OSError:
-        return
-    name_id = _identity_or_none(dirfd, name)
-    tmp_id = _identity_or_none(dirfd, tmp)
-    if tmp_id == our_id and name_id != our_id:
-        return
-    if name_id is None or tmp_id is None:
-        return
-    try:
-        _exchange_names(dirfd, tmp, name)
-    except OSError:
-        return
-
-
-def _unlink_ours(dirfd, tmp, name, our_id):
-    """Delete the temporary only when it is the inode this update created.
-
-    Before that inode is recorded, the temporary name is still the exclusive
-    file this update created, so a failed write can remove it. After the
-    exchange, a temporary name that points at any other inode is left alone.
-    """
-    if tmp is None:
-        return
-    held = _identity_or_none(dirfd, tmp)
-    if held is None or held == _identity_or_none(dirfd, name):
-        return
-    if our_id is not None and held != our_id:
-        return
-    try:
-        os.unlink(tmp, dir_fd=dirfd)
-    except OSError:
-        pass
+def _write_inode(fd, data):
+    os.lseek(fd, 0, os.SEEK_SET)
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise ScanError("short write")
+        view = view[written:]
+    os.ftruncate(fd, len(data))
+    os.fsync(fd)
 
 
 def replace_if_current(dirfd, name, expected, data, limit):
-    """Publish data only when the bytes we displace are still expected.
+    """Write data only while this inode still holds the expected bytes.
 
-    The directory lock keeps our own writers in order. The exchange notices
-    an editor or an Omarchy save. A different file is a failed update: it is
-    put back on the published name when our inode is the one in the way, and
-    cleanup deletes only the inode this function created.
+    The directory entry is never renamed. A newer inode at that name stays
+    the live file, and this update fails without moving it. Changed bytes
+    are rejected before the first write.
     """
     if not isinstance(expected, bytes) or not isinstance(data, bytes):
         return False
-    if not _ok_component(name) or len(data) > limit or len(expected) > limit:
+    if not _ok_component(name) or len(data) > limit or len(expected) > limit or b"\x00" in data:
         raise ScanError("refusing bindings")
-    fcntl.flock(dirfd, fcntl.LOCK_EX)
-    tmp = None
-    our_id = None
-    write_fd = -1
     try:
-        loaded = read_shared(dirfd, name, limit)
-        if loaded is None or loaded[0] != expected:
-            return False
-        mode = loaded[1]
-        if mode & 0o022:
-            raise ScanError("refusing bindings")
-        import secrets
-        tmp = ".mellow-hotkey.%s.tmp" % secrets.token_hex(8)
-        write_fd = os.open(
-            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            mode, dir_fd=dirfd,
-        )
-        os.fchmod(write_fd, mode)
-        view = memoryview(data)
-        while view:
-            written = os.write(write_fd, view)
-            if written <= 0:
-                raise ScanError("short write")
-            view = view[written:]
-        os.fsync(write_fd)
-        info = os.fstat(write_fd)
-        our_id = (info.st_dev, info.st_ino)
-        os.close(write_fd)
-        write_fd = -1
-        try:
-            _exchange_names(dirfd, tmp, name)
-        except FileNotFoundError:
-            return False
-        displaced, displaced_id = _read_displaced(dirfd, tmp, limit)
-        if (displaced == expected and displaced_id is not None
-                and _identity_or_none(dirfd, name) == our_id
-                and _unlink_matching(dirfd, tmp, displaced_id)):
-            tmp = None
-            os.fsync(dirfd)
-            return True
-        _restore_published(dirfd, tmp, name, our_id)
+        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    except FileNotFoundError:
         return False
-    finally:
-        if write_fd >= 0:
-            os.close(write_fd)
-        _unlink_ours(dirfd, tmp, name, our_id)
+    except OSError:
+        raise ScanError("refusing bindings")
+    try:
         try:
-            fcntl.flock(dirfd, fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            raise ScanError("refusing bindings")
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > limit):
+            raise ScanError("refusing bindings")
+        os.set_blocking(fd, True)
+        ident = (info.st_dev, info.st_ino)
+        if not _confirm_current(dirfd, fd, name, ident, expected, limit):
+            return False
+        _write_inode(fd, data)
+        if _identity_or_none(dirfd, name) != ident:
+            return False
+        return True
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
+        os.close(fd)
 
 
 def binds_include_panel_chord(blob):
@@ -1586,7 +1503,7 @@ def live_panel_chord():
 
 
 def _append_fresh_hotkey(dirfd):
-    """Append the block to the file from a new read. A save in between is kept."""
+    """Append the block in place when a new read is still current."""
     for _attempt in (1, 2):
         loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
         if loaded is None:
@@ -1603,7 +1520,7 @@ def _append_fresh_hotkey(dirfd):
 
 
 def _drop_fresh_hotkey(dirfd):
-    """Remove one exact block from the current file. Never write an older copy back."""
+    """Remove one exact block from the current inode. A replaced file is left alone."""
     for _attempt in (1, 2):
         loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
         if loaded is None:
@@ -1639,7 +1556,7 @@ def panel_hotkey(home, write):
         if not write or state != "free":
             return state, False
         # binds and configerrors wait on Hyprland. The file read above is stale
-        # after that wait, so the write and any undo both use a later read.
+        # after that wait, so the write and any undo both start from a later read.
         before = _hyprctl(["configerrors"], 5, 65536)
         state, wrote = _append_fresh_hotkey(dirfd)
         if not wrote:

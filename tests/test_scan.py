@@ -367,6 +367,12 @@ class HotkeyTests(unittest.TestCase):
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- current\nnext\n")
                 self.assertEqual(mode, 0o644)
+                self.assertTrue(scan.replace_if_current(
+                    directory, name, blob, b"-- current\n", scan.MAX_BINDINGS
+                ))
+                blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
+                self.assertEqual(blob, b"-- current\n")
+                self.assertEqual(mode, 0o644)
             finally:
                 os.close(directory)
 
@@ -405,27 +411,27 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
-                real = scan._exchange_names
+                real = scan._confirm_current
                 state = {"done": False}
 
-                def rewrite_then_exchange(dirfd, src, dst):
+                def rewrite_then_confirm(dirfd, handle, entry, ident, expected, limit):
                     if not state["done"]:
                         state["done"] = True
-                        out = os.open(dst, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+                        out = os.open(entry, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
                         os.write(out, b"-- newer from editor\n")
                         os.close(out)
-                    return real(dirfd, src, dst)
+                    return real(dirfd, handle, entry, ident, expected, limit)
 
-                scan._exchange_names = rewrite_then_exchange
+                scan._confirm_current = rewrite_then_confirm
                 try:
                     self.assertFalse(scan.replace_if_current(
                         directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
                     ))
                 finally:
-                    scan._exchange_names = real
+                    scan._confirm_current = real
                 blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- newer from editor\n")
-                self.assertFalse(any(entry.startswith(".mellow-hotkey.") for entry in os.listdir(tmp)))
+                self.assertEqual(os.listdir(tmp), [name])
             finally:
                 os.close(directory)
 
@@ -437,24 +443,24 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
-                real = scan._exchange_names
+                real = scan._confirm_current
                 state = {"done": False}
 
-                def delete_then_exchange(dirfd, src, dst):
+                def delete_then_confirm(dirfd, handle, entry, ident, expected, limit):
                     if not state["done"]:
                         state["done"] = True
-                        os.unlink(dst, dir_fd=dirfd)
-                    return real(dirfd, src, dst)
+                        os.unlink(entry, dir_fd=dirfd)
+                    return real(dirfd, handle, entry, ident, expected, limit)
 
-                scan._exchange_names = delete_then_exchange
+                scan._confirm_current = delete_then_confirm
                 try:
                     self.assertFalse(scan.replace_if_current(
                         directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
                     ))
                 finally:
-                    scan._exchange_names = real
+                    scan._confirm_current = real
                 self.assertIsNone(scan.read_shared(directory, name, scan.MAX_BINDINGS))
-                self.assertFalse(any(entry.startswith(".mellow-hotkey.") for entry in os.listdir(tmp)))
+                self.assertEqual(os.listdir(tmp), [])
             finally:
                 os.close(directory)
 
@@ -466,8 +472,8 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
-                real = scan._exchange_names
-                state = {"n": 0}
+                real = scan._write_inode
+                state = {"done": False, "ident": None}
 
                 def plant(dirfd, payload):
                     token = os.urandom(4).hex()
@@ -479,31 +485,25 @@ class HotkeyTests(unittest.TestCase):
                     os.write(out, payload)
                     os.close(out)
                     os.rename(planted, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    state["ident"] = scan._identity_or_none(dirfd, name)
 
-                def save_during_rollback(dirfd, src, dst):
-                    state["n"] += 1
-                    if state["n"] == 1:
-                        plant(dirfd, b"-- newer before publish\n")
-                    elif state["n"] == 2:
-                        plant(dirfd, b"-- newest during rollback\n")
-                    return real(dirfd, src, dst)
+                def save_then_write(handle, data):
+                    if not state["done"]:
+                        state["done"] = True
+                        plant(directory, b"-- newest during rollback\n")
+                    return real(handle, data)
 
-                scan._exchange_names = save_during_rollback
+                scan._write_inode = save_then_write
                 try:
                     self.assertFalse(scan.replace_if_current(
                         directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
                     ))
                 finally:
-                    scan._exchange_names = real
+                    scan._write_inode = real
+                self.assertEqual(scan._identity_or_none(directory, name), state["ident"])
                 blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- newest during rollback\n")
-                found = {}
-                for entry in os.listdir(tmp):
-                    with open(os.path.join(tmp, entry), "rb") as handle:
-                        found[entry] = handle.read()
-                self.assertIn(b"-- newest during rollback\n", found.values())
-                self.assertIn(b"-- newer before publish\n", found.values())
-                self.assertNotIn(b"-- current\nplus\n", found.values())
+                self.assertEqual(os.listdir(tmp), [name])
             finally:
                 os.close(directory)
 
