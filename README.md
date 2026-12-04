@@ -142,7 +142,9 @@ Wake-on-LAN sends one UDP packet to port 9, to the broadcast address of the curr
 
 ## Hotkey
 
-The dropdown offers Super+Alt+N when that chord is free and you have not dismissed the offer. The offer sits under Open full and the host count. `b`, or Set Super+Alt+N (b), checks Hyprland, reads `~/.config/hypr/bindings.lua` again, and publishes one marked block only when that file is still those bytes. The new file is finished before it replaces the current one. A failed write leaves the current file unchanged. A save that changes the file first stays in place, and this update fails. It then reloads Hyprland. If the reload reports a new config error, that marked block is removed only when the file is still the one just published. A newer save is left in place. Nothing is written until you press `b` or click that button. On the host list, `x` dismisses the offer, and the x beside it does the same. That choice is saved, and the offer does not come back. If the chord is already used, the offer is not shown. The full window does not show it.
+The dropdown offers Super+Alt+N when that chord is free and you have not dismissed the offer. The offer sits under Open full and the host count. `b`, or Set Super+Alt+N (b), checks Hyprland and reads `~/.config/hypr/bindings.lua`. It does not write that file. When the chord is free, it creates `~/.local/state/hypr/bindings.lua` only if that path is absent, then reloads Hyprland. Omarchy loads that state file in front of `~/.config/hypr/bindings.lua`. The state file runs your bindings first, then adds Super+Alt+N when your file does not already name that chord. If the state path already exists and is not this file, it is left unchanged and the shortcut is not set. A failed write does not create it. A file that appears at that path before publication stays there. If the reload reports a new config error, neither file is deleted or rewritten. Nothing is written until you press `b` or click that button. On the host list, `x` dismisses the offer, and the x beside it does the same. That choice is saved, and the offer does not come back. If the chord is already used, the offer is not shown. The full window does not show it.
+
+An older install may instead have this block in `~/.config/hypr/bindings.lua`. That block is left as it is, and the state file is not added:
 
 ```lua
 -- mellow-ip-scan: begin
@@ -172,6 +174,7 @@ No sudo or pkexec is required. The only packets are ping, the optional TCP conne
 | --- | --- |
 | `~/.config/omarchy/shell.json` | Range, ports, filters, column order, presets, and whether the offer under Open full was dismissed, on this widget's entry |
 | `~/.local/state/mellow-ip-scan/last-scan.json` | Last scan, including the time it finished. Mode 0600 |
+| `~/.local/state/hypr/bindings.lua` | Shortcut loader, created only when you set Super+Alt+N and this path is absent. Mode 0600. It runs `~/.config/hypr/bindings.lua`, then adds the chord when your file does not already name it |
 | `~/Downloads/mellow-ip-scan-*.csv` and `.txt` | Exports you asked for |
 
 The state directory is created when a scan finishes or you export. Opening the panel does not start a scan.
@@ -182,7 +185,7 @@ The state directory is created when a scan finishes or you export. Opening the p
 omarchy plugin remove io.github.07dcolem.mellow-ip-scan
 ```
 
-That removes the plugin and its bar entry. It does not delete `~/.local/state/mellow-ip-scan/`, files already written under `~/Downloads/`, or a hotkey block in `~/.config/hypr/bindings.lua`. Those stay until you delete them. The hotkey block is the three lines between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. No background process is left running.
+That removes the plugin and its bar entry. It does not delete `~/.local/state/mellow-ip-scan/`, files already written under `~/Downloads/`, `~/.local/state/hypr/bindings.lua`, or a hotkey block already present in `~/.config/hypr/bindings.lua`. Those stay until you delete them. The state file is the loader between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. The older block is the same three lines in `~/.config/hypr/bindings.lua`. Deleting the state file makes Hyprland load your bindings file directly again on the next reload. No background process is left running.
 
 ## Development
 

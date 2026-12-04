@@ -7,6 +7,7 @@ JSON lines on stdout. Addresses, MACs, and ports are checked again here
 before any program runs.
 """
 
+import ctypes
 import datetime
 import errno
 import ipaddress
@@ -1240,10 +1241,34 @@ HOTKEY_END = "-- mellow-ip-scan: end"
 HOTKEY_BLOCK = HOTKEY_BEGIN + "\n" + HOTKEY_BODY + "\n" + HOTKEY_END + "\n"
 BINDINGS_DIR = (".config", "hypr")
 BINDINGS_NAME = "bindings.lua"
+# Omarchy loads ~/.local/state/?.lua before ~/.config/?.lua. This name is
+# hypr.bindings. It is created only when absent, then left in place.
+BIND_STATE_DIR = (".local", "state", "hypr")
+BIND_STATE_NAME = "bindings.lua"
 MAX_BINDINGS = 256 * 1024
 HYPRCTL = "/usr/bin/hyprctl"
+# linux/fs.h. renameat2 fails with EEXIST when the destination name exists.
+RENAME_NOREPLACE = 1
 # Hyprland: SUPER is bit 6, ALT is bit 3.
 PANEL_CHORD_MASK = (1 << 6) | (1 << 3)
+# dofile runs the user's bindings first. The extra bind is skipped when that
+# file already names the chord, so a later save of it is what Hyprland loads.
+PANEL_BIND_LUA = b"""-- mellow-ip-scan: begin
+-- Created only when this path is absent. It is never replaced.
+-- Personal bindings stay in ~/.config/hypr/bindings.lua and are run first.
+local path = (os.getenv("HOME") or "") .. "/.config/hypr/bindings.lua"
+dofile(path)
+local handle = io.open(path, "r")
+local body = ""
+if handle ~= nil then
+  body = handle:read("*a") or ""
+  handle:close()
+end
+if string.find(string.gsub(string.upper(body), "%s+", ""), "SUPER+ALT+N", 1, true) == nil then
+  o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
+end
+-- mellow-ip-scan: end
+"""
 
 
 def _chord_lines(text):
@@ -1280,50 +1305,6 @@ def classify_bindings(text):
     return "free"
 
 
-def render_panel_hotkey_bytes(blob):
-    """Append the fixed block to a free file. Other states are left untouched."""
-    if not isinstance(blob, bytes) or len(blob) > MAX_BINDINGS or b"\x00" in blob:
-        return "broken", None
-    try:
-        text = blob.decode("utf-8", "strict")
-    except UnicodeError:
-        return "broken", None
-    state = classify_bindings(text)
-    if state != "free":
-        return state, None
-    prefix = blob
-    if prefix and not prefix.endswith(b"\n"):
-        prefix += b"\n"
-    rendered = prefix + HOTKEY_BLOCK.encode("ascii")
-    if len(rendered) > MAX_BINDINGS:
-        return "broken", None
-    return "set", rendered
-
-
-def splice_hotkey_block(blob):
-    """Remove one exact hotkey block. None means the file must be left as it is."""
-    if not isinstance(blob, bytes) or len(blob) > MAX_BINDINGS or b"\x00" in blob:
-        return None
-    try:
-        text = blob.decode("utf-8", "strict")
-    except UnicodeError:
-        return None
-    block = HOTKEY_BLOCK
-    if text.count(block) != 1:
-        return None
-    index = text.find(block)
-    if index > 0 and text[index - 1] != "\n":
-        return None
-    updated = text[:index] + text[index + len(block):]
-    try:
-        rendered = updated.encode("utf-8")
-    except UnicodeError:
-        return None
-    if len(rendered) > MAX_BINDINGS:
-        return None
-    return rendered
-
-
 def _identity_or_none(dirfd, name):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
@@ -1334,51 +1315,6 @@ def _identity_or_none(dirfd, name):
         if not stat.S_ISREG(info.st_mode):
             return None
         return info.st_dev, info.st_ino
-    finally:
-        os.close(fd)
-
-
-def _read_fd(fd, limit):
-    os.lseek(fd, 0, os.SEEK_SET)
-    blob = b""
-    while len(blob) <= limit:
-        chunk = os.read(fd, min(65536, limit + 1 - len(blob)))
-        if not chunk:
-            break
-        blob += chunk
-    return blob
-
-
-def _snapshot_shared(dirfd, name, limit):
-    """Return the live bytes, mode, and inode, or None when the name is gone.
-
-    None also means the name changed while it was being read. The caller
-    leaves that file in place.
-    """
-    if not _ok_component(name):
-        raise ScanError("refusing bindings")
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise ScanError("refusing bindings")
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > limit):
-            raise ScanError("refusing bindings")
-        os.set_blocking(fd, True)
-        blob = _read_fd(fd, limit)
-        if len(blob) > limit:
-            raise ScanError("refusing bindings")
-        again = os.fstat(fd)
-        ident = (info.st_dev, info.st_ino)
-        if (again.st_dev, again.st_ino) != ident or again.st_size != len(blob):
-            return None
-        if _identity_or_none(dirfd, name) != ident:
-            return None
-        return blob, info.st_mode & 0o777, ident
     finally:
         os.close(fd)
 
@@ -1413,40 +1349,50 @@ def _write_temp(dirfd, name, data, mode):
         os.close(fd)
 
 
-def replace_if_current(dirfd, name, expected, data, limit):
-    """Publish data only when name still has these bytes.
+def _rename_noreplace(dirfd, src, dst):
+    """Publish src onto dst only when dst does not exist.
 
-    The new file is synced before it is published. It replaces the directory
-    entry only while that entry is still the inode and bytes just read. The
-    live inode is never written and never renamed aside. A changed file stays
-    where it is.
+    The kernel rejects the rename when the destination name is already there.
+    A file created after the temporary was written stays the directory entry.
     """
-    if not isinstance(expected, bytes) or not isinstance(data, bytes):
-        return False
-    if not _ok_component(name) or len(data) > limit or len(expected) > limit or b"\x00" in data:
+    if not _ok_component(src) or not _ok_component(dst):
         raise ScanError("refusing bindings")
-    current = _snapshot_shared(dirfd, name, limit)
-    if current is None:
-        return False
-    blob, mode, ident = current
-    if blob != expected:
-        return False
-    tmp = _write_temp(dirfd, name, data, mode)
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = libc.renameat2
+    renameat2.argtypes = [
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = renameat2(dirfd, os.fsencode(src), dirfd, os.fsencode(dst), RENAME_NOREPLACE)
+    if result == 0:
+        return
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), dst)
+
+
+def publish_absent(dirfd, name, data):
+    """Create name with data. An existing name is left unchanged.
+
+    The temporary is synced before renameat2(RENAME_NOREPLACE). That call is
+    the publication. It does not replace a file, a symlink, or a directory.
+    """
+    if not isinstance(data, bytes) or b"\x00" in data or len(data) > MAX_BINDINGS:
+        raise ScanError("refusing bindings")
+    if not _ok_component(name):
+        raise ScanError("refusing bindings")
+    tmp = _write_temp(dirfd, name, data, 0o600)
     published = False
     try:
-        current = _snapshot_shared(dirfd, name, limit)
-        if current is None:
-            return False
-        blob, _mode, ident_now = current
-        if blob != expected or ident_now != ident:
-            return False
-        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        _rename_noreplace(dirfd, tmp, name)
         published = True
         try:
             os.fsync(dirfd)
         except OSError:
             pass
         return True
+    except FileExistsError:
+        return False
     finally:
         if not published:
             try:
@@ -1536,80 +1482,119 @@ def live_panel_chord():
     return binds_include_panel_chord(_hyprctl(["binds", "-j"], 5, 1024 * 1024))
 
 
-def _append_fresh_hotkey(dirfd):
-    """Publish the block when a new read is still the live file."""
-    for _attempt in (1, 2):
-        loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
-        if loaded is None:
-            return "broken", False
-        blob, _mode = loaded
-        rendered_state, rendered = render_panel_hotkey_bytes(blob)
-        if rendered_state == "broken":
-            return "broken", False
-        if rendered_state != "set" or rendered is None:
-            return rendered_state, False
-        if replace_if_current(dirfd, BINDINGS_NAME, blob, rendered, MAX_BINDINGS):
-            return "ours", True
-    return "free", False
+def _bindings_file_state(config_dirfd):
+    loaded = read_shared(config_dirfd, BINDINGS_NAME, MAX_BINDINGS)
+    if loaded is None:
+        return "broken"
+    blob, _mode = loaded
+    try:
+        text = blob.decode("utf-8", "strict")
+    except UnicodeError:
+        return "broken"
+    return classify_bindings(text)
 
 
-def _drop_fresh_hotkey(dirfd):
-    """Remove one exact block by publishing that edit. A replaced file is left alone."""
-    for _attempt in (1, 2):
-        loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
-        if loaded is None:
-            return False
-        blob, _mode = loaded
-        stripped = splice_hotkey_block(blob)
-        if stripped is None or stripped == blob:
-            return False
-        if replace_if_current(dirfd, BINDINGS_NAME, blob, stripped, MAX_BINDINGS):
-            return True
-    return False
+def _state_bind_kind(state_dirfd):
+    """Return ours, absent, or other. A dirfd of None is absent."""
+    if state_dirfd is None:
+        return "absent"
+    try:
+        loaded = read_shared(state_dirfd, BIND_STATE_NAME, MAX_BINDINGS)
+    except ScanError:
+        return "other"
+    if loaded is None:
+        return "absent"
+    blob, _mode = loaded
+    if blob == PANEL_BIND_LUA:
+        return "ours"
+    return "other"
+
+
+def install_panel_bind(config_dirfd, state_dirfd, write):
+    """Publish the loader only when its name is absent.
+
+    ~/.config/hypr/bindings.lua is read and never written. A legacy marked
+    block still counts as ours. An existing state file that is not this
+    loader is left in place.
+    """
+    file_state = _bindings_file_state(config_dirfd)
+    if file_state == "broken":
+        return "broken", False
+    if file_state == "ours":
+        return "ours", False
+    if file_state == "taken":
+        return "taken", False
+    kind = _state_bind_kind(state_dirfd)
+    if kind == "ours":
+        return "ours", False
+    if kind == "other":
+        return "broken", False
+    if not write:
+        return "free", False
+    if state_dirfd is None:
+        return "broken", False
+    if publish_absent(state_dirfd, BIND_STATE_NAME, PANEL_BIND_LUA):
+        return "ours", True
+    if _state_bind_kind(state_dirfd) == "ours":
+        return "ours", False
+    return "broken", False
+
+
+def _open_state_dir(home, create):
+    try:
+        return open_dir_chain(home, BIND_STATE_DIR, lock_leaf=create, create=create)
+    except ScanError as error:
+        if not create and str(error) == "absent":
+            return None
+        raise
 
 
 def panel_hotkey(home, write):
-    """Read the user bindings. write=True appends the block and reloads Hyprland."""
-    dirfd = open_dir_chain(home, BINDINGS_DIR, lock_leaf=False, create=False)
+    """Read the user bindings. write=True creates the loader and reloads.
+
+    The user's bindings.lua is not opened for write. A new config error does
+    not delete the loader or rewrite bindings.lua: both would be a second
+    chance to replace a file that appeared after the publish.
+    """
+    config = open_dir_chain(home, BINDINGS_DIR, lock_leaf=False, create=False)
     try:
-        loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
-        if loaded is None:
+        state_fd = _open_state_dir(home, False)
+        try:
+            file_state, _wrote = install_panel_bind(config, state_fd, False)
+        finally:
+            if state_fd is not None:
+                os.close(state_fd)
+        if file_state == "broken":
             return "broken", False
-        blob, _mode = loaded
-        rendered_state, _rendered = render_panel_hotkey_bytes(blob)
-        if rendered_state == "broken":
-            return "broken", False
-        file_state = "free" if rendered_state == "set" else rendered_state
         try:
             live = live_panel_chord()
         except ScanError:
             if write:
                 return "broken", False
             raise
-        state = combine_hotkey(file_state, live)
-        if not write or state != "free":
-            return state, False
-        # binds and configerrors wait on Hyprland. The file read above is stale
-        # after that wait, so the write and any undo both start from a later read.
+        if file_state == "ours":
+            return "ours", False
+        observed = combine_hotkey(file_state, live)
+        if observed != "free" or not write:
+            return observed, False
+        # Hyprland was queried above. Read the files again before creating
+        # anything, so a save during that wait is the file that is kept.
         before = _hyprctl(["configerrors"], 5, 65536)
-        state, wrote = _append_fresh_hotkey(dirfd)
-        if not wrote:
-            return state, False
+        state_fd = _open_state_dir(home, True)
         try:
-            _hyprctl(["reload"], 8, 65536)
-            after = _hyprctl(["configerrors"], 5, 65536)
-            if before.strip() != after.strip():
-                raise ScanError("hyprland reported new config errors")
-        except ScanError:
-            if _drop_fresh_hotkey(dirfd):
-                try:
-                    _hyprctl(["reload"], 8, 65536)
-                except ScanError:
-                    pass
-            raise
-        return "ours", True
+            new_state, wrote = install_panel_bind(config, state_fd, True)
+        finally:
+            if state_fd is not None:
+                os.close(state_fd)
+        if not wrote:
+            return new_state, False
+        _hyprctl(["reload"], 8, 65536)
+        after = _hyprctl(["configerrors"], 5, 65536)
+        if before.strip() != after.strip():
+            raise ScanError("hyprland reported new config errors")
+        return new_state, True
     finally:
-        os.close(dirfd)
+        os.close(config)
 
 
 def main(argv):

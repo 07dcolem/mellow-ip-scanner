@@ -294,19 +294,14 @@ class ToolTests(unittest.TestCase):
 
 
 class HotkeyTests(unittest.TestCase):
-    def test_appends_only_the_fixed_block(self):
-        original = b"-- keep this line\n"
-        state, rendered = scan.render_panel_hotkey_bytes(original)
-        self.assertEqual(state, "set")
-        self.assertTrue(rendered.startswith(original))
-        self.assertTrue(rendered.endswith(scan.HOTKEY_BLOCK.encode("ascii")))
-        text = rendered.decode("ascii")
-        self.assertEqual(scan.classify_bindings(text), "ours")
-        self.assertEqual(text.count("SUPER + ALT + N"), 1)
-        self.assertNotIn("toggleWindow", text)
-        again, extra = scan.render_panel_hotkey_bytes(rendered)
-        self.assertEqual(again, "ours")
-        self.assertIsNone(extra)
+    def test_legacy_block_is_ours_and_personal_bindings_run_first(self):
+        self.assertEqual(scan.classify_bindings(scan.HOTKEY_BLOCK), "ours")
+        lua = scan.PANEL_BIND_LUA.decode("ascii")
+        self.assertLess(lua.index("dofile(path)"), lua.index("o.bind("))
+        self.assertEqual(lua.count("o.bind("), 1)
+        self.assertIn('panel = "io.github.07dcolem.mellow-ip-scan"', lua)
+        self.assertNotIn("toggleWindow", lua)
+        self.assertNotIn("\x00", lua)
 
     def test_refuses_a_taken_or_edited_block(self):
         self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + N", "Other", "true")\n'), "taken")
@@ -329,26 +324,16 @@ class HotkeyTests(unittest.TestCase):
         with self.assertRaises(scan.ScanError):
             scan.binds_include_panel_chord(b"not-json")
 
-    def test_a_later_save_is_what_gets_the_block(self):
-        stale = b"-- old\n"
-        fresh = stale + b"-- saved while waiting\n"
-        state, rendered = scan.render_panel_hotkey_bytes(fresh)
-        self.assertEqual(state, "set")
-        self.assertIn(b"-- saved while waiting\n", rendered)
-        _stale_state, stale_rendered = scan.render_panel_hotkey_bytes(stale)
-        self.assertNotEqual(rendered, stale_rendered)
+    def _bindings_home(self, tmp, text):
+        home = Path(tmp)
+        hypr = home / ".config" / "hypr"
+        hypr.mkdir(parents=True)
+        path = hypr / "bindings.lua"
+        path.write_bytes(text)
+        path.chmod(0o644)
+        return home, path
 
-    def test_rollback_removes_only_the_marked_block(self):
-        base = b"-- old\n-- saved while waiting\n"
-        _state, rendered = scan.render_panel_hotkey_bytes(base)
-        raced = rendered + b"-- saved while reloading\n"
-        stripped = scan.splice_hotkey_block(raced)
-        self.assertEqual(stripped, base + b"-- saved while reloading\n")
-        self.assertNotIn(b"mellow-ip-scan", stripped)
-        self.assertIsNone(scan.splice_hotkey_block(rendered.replace(b"Mellow IP Scan", b"Other")))
-        self.assertIsNone(scan.splice_hotkey_block(rendered + rendered))
-
-    def test_replace_keeps_a_file_that_changed(self):
+    def test_publish_leaves_an_existing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
@@ -357,29 +342,71 @@ class HotkeyTests(unittest.TestCase):
                 os.write(fd, b"-- current\n")
                 os.close(fd)
                 before = scan._identity_or_none(directory, name)
-                self.assertFalse(scan.replace_if_current(
-                    directory, name, b"-- stale\n", b"-- stale\nplus\n", scan.MAX_BINDINGS
-                ))
+                self.assertFalse(scan.publish_absent(directory, name, scan.PANEL_BIND_LUA))
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- current\n")
+                self.assertEqual(mode, 0o644)
                 self.assertEqual(scan._identity_or_none(directory, name), before)
-                self.assertTrue(scan.replace_if_current(
-                    directory, name, blob, blob + b"next\n", scan.MAX_BINDINGS
-                ))
-                blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
-                self.assertEqual(blob, b"-- current\nnext\n")
-                self.assertEqual(mode, 0o644)
-                self.assertNotEqual(scan._identity_or_none(directory, name), before)
-                self.assertTrue(scan.replace_if_current(
-                    directory, name, blob, b"-- current\n", scan.MAX_BINDINGS
-                ))
-                blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
-                self.assertEqual(blob, b"-- current\n")
-                self.assertEqual(mode, 0o644)
+                self.assertEqual(os.listdir(tmp), [name])
             finally:
                 os.close(directory)
 
-    def test_shared_write_keeps_mode_and_refuses_a_symlink(self):
+    def test_a_file_planted_at_rename_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            real = scan._rename_noreplace
+
+            def plant(dirfd, src, dst):
+                fd = os.open(
+                    dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o644, dir_fd=dirfd,
+                )
+                os.write(fd, b"-- editor saved this\n")
+                os.close(fd)
+                return real(dirfd, src, dst)
+
+            scan._rename_noreplace = plant
+            try:
+                self.assertFalse(scan.publish_absent(directory, "bindings.lua", scan.PANEL_BIND_LUA))
+                blob, mode = scan.read_shared(directory, "bindings.lua", scan.MAX_BINDINGS)
+                self.assertEqual(blob, b"-- editor saved this\n")
+                self.assertEqual(mode, 0o644)
+                self.assertEqual(os.listdir(tmp), ["bindings.lua"])
+            finally:
+                scan._rename_noreplace = real
+                os.close(directory)
+
+    def test_a_failed_write_creates_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            real = scan._fill_temp
+
+            def partial_then_fail(handle, _data):
+                os.write(handle, b"PARTIAL")
+                raise scan.ScanError("short write")
+
+            scan._fill_temp = partial_then_fail
+            try:
+                with self.assertRaises(scan.ScanError):
+                    scan.publish_absent(directory, "bindings.lua", scan.PANEL_BIND_LUA)
+                self.assertEqual(os.listdir(tmp), [])
+            finally:
+                scan._fill_temp = real
+                os.close(directory)
+
+    def test_a_symlink_at_the_loader_name_is_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.symlink("elsewhere", "bindings.lua", dir_fd=directory)
+                self.assertFalse(scan.publish_absent(directory, "bindings.lua", scan.PANEL_BIND_LUA))
+                self.assertTrue(stat.S_ISLNK(os.lstat(os.path.join(tmp, "bindings.lua")).st_mode))
+                self.assertEqual(os.readlink(os.path.join(tmp, "bindings.lua")), "elsewhere")
+                self.assertEqual(os.listdir(tmp), ["bindings.lua"])
+            finally:
+                os.close(directory)
+
+    def test_shared_read_keeps_mode_and_refuses_a_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
@@ -389,12 +416,6 @@ class HotkeyTests(unittest.TestCase):
                 os.close(fd)
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- keep\n")
-                self.assertEqual(mode, 0o644)
-                self.assertTrue(scan.replace_if_current(
-                    directory, name, blob, blob + b"next\n", scan.MAX_BINDINGS
-                ))
-                blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
-                self.assertEqual(blob, b"-- keep\nnext\n")
                 self.assertEqual(mode, 0o644)
                 os.chmod(os.path.join(tmp, name), 0o666)
                 with self.assertRaises(scan.ScanError):
@@ -406,140 +427,148 @@ class HotkeyTests(unittest.TestCase):
             finally:
                 os.close(directory)
 
-    def _gate_second_snapshot(self, plant):
-        real = scan._snapshot_shared
-        state = {"calls": 0}
-
-        def wrapped(dirfd, entry, limit):
-            state["calls"] += 1
-            if state["calls"] == 2:
-                plant(dirfd, entry)
-            return real(dirfd, entry, limit)
-
-        return real, wrapped
-
-    def test_an_intervening_save_is_kept(self):
+    def test_install_does_not_rename_user_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            home, bindings = self._bindings_home(tmp, b"-- personal\n")
+            before = bindings.stat().st_ino
+            config = os.open(home / ".config" / "hypr", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            state_path = home / ".local" / "state" / "hypr"
+            state_path.mkdir(parents=True)
+            state = os.open(state_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            real_rename = os.rename
+            renamed = []
+
+            def record(*args, **kwargs):
+                renamed.append(args)
+                return real_rename(*args, **kwargs)
+
+            os.rename = record
             try:
-                name = "bindings.lua"
-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
-                os.write(fd, b"-- current\n")
-                os.close(fd)
-                before = scan._identity_or_none(directory, name)
-
-                def rewrite(dirfd, entry):
-                    out = os.open(entry, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
-                    os.write(out, b"-- newer from editor\n")
-                    os.close(out)
-
-                real, wrapped = self._gate_second_snapshot(rewrite)
-                scan._snapshot_shared = wrapped
-                try:
-                    self.assertFalse(scan.replace_if_current(
-                        directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
-                    ))
-                finally:
-                    scan._snapshot_shared = real
-                blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
-                self.assertEqual(blob, b"-- newer from editor\n")
-                self.assertEqual(scan._identity_or_none(directory, name), before)
-                self.assertEqual(os.listdir(tmp), [name])
+                got, wrote = scan.install_panel_bind(config, state, True)
+                self.assertEqual((got, wrote), ("ours", True))
+                self.assertEqual(renamed, [])
+                self.assertEqual(bindings.read_bytes(), b"-- personal\n")
+                self.assertEqual(bindings.stat().st_ino, before)
+                self.assertEqual(bindings.stat().st_mode & 0o777, 0o644)
+                loader = state_path / "bindings.lua"
+                loader_inode = loader.stat().st_ino
+                self.assertEqual(loader.read_bytes(), scan.PANEL_BIND_LUA)
+                self.assertEqual(loader.stat().st_mode & 0o777, 0o600)
+                again, wrote_again = scan.install_panel_bind(config, state, True)
+                self.assertEqual((again, wrote_again), ("ours", False))
+                self.assertEqual(loader.stat().st_ino, loader_inode)
+                self.assertEqual(os.listdir(state_path), ["bindings.lua"])
             finally:
-                os.close(directory)
+                os.rename = real_rename
+                os.close(config)
+                os.close(state)
 
-    def test_a_deleted_file_is_not_recreated(self):
+    def test_a_save_during_the_hyprland_wait_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            home, bindings = self._bindings_home(tmp, b"-- personal\n")
+            before = bindings.stat().st_ino
+            saved = b'-- saved while hyprland was queried\no.bind("SUPER + ALT + N", "Other", "true")\n'
+
+            def live():
+                bindings.write_bytes(saved)
+                return False
+
+            real_live = scan.live_panel_chord
+            real_hypr = scan._hyprctl
+            scan.live_panel_chord = live
+            scan._hyprctl = lambda args, timeout, limit: b""
             try:
-                name = "bindings.lua"
-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
-                os.write(fd, b"-- current\n")
-                os.close(fd)
-
-                def delete(dirfd, entry):
-                    os.unlink(entry, dir_fd=dirfd)
-
-                real, wrapped = self._gate_second_snapshot(delete)
-                scan._snapshot_shared = wrapped
-                try:
-                    self.assertFalse(scan.replace_if_current(
-                        directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
-                    ))
-                finally:
-                    scan._snapshot_shared = real
-                self.assertIsNone(scan.read_shared(directory, name, scan.MAX_BINDINGS))
-                self.assertEqual(os.listdir(tmp), [])
+                got, wrote = scan.panel_hotkey(str(home), True)
             finally:
-                os.close(directory)
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual((got, wrote), ("taken", False))
+            self.assertEqual(bindings.read_bytes(), saved)
+            self.assertEqual(bindings.stat().st_ino, before)
+            self.assertFalse((home / ".local" / "state" / "hypr" / "bindings.lua").exists())
 
-    def test_a_failed_write_leaves_the_live_file(self):
+    def test_reload_errors_leave_the_new_file_and_the_user_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            home, bindings = self._bindings_home(tmp, b"-- personal\n")
+            before = bindings.stat().st_ino
+            seen = {"configerrors": 0}
+
+            def hyprctl(args, timeout, limit):
+                if args == ["configerrors"]:
+                    seen["configerrors"] += 1
+                    return b"clean\n" if seen["configerrors"] == 1 else b"new error\n"
+                if args == ["reload"]:
+                    return b""
+                raise AssertionError(args)
+
+            real_live = scan.live_panel_chord
+            real_hypr = scan._hyprctl
+            scan.live_panel_chord = lambda: False
+            scan._hyprctl = hyprctl
             try:
-                name = "bindings.lua"
-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
-                os.write(fd, b"-- current\n")
-                os.close(fd)
-                before = scan._identity_or_none(directory, name)
-                real = scan._fill_temp
-
-                def partial_then_fail(handle, _data):
-                    os.write(handle, b"PARTIAL")
-                    raise scan.ScanError("short write")
-
-                scan._fill_temp = partial_then_fail
-                try:
-                    with self.assertRaises(scan.ScanError):
-                        scan.replace_if_current(
-                            directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
-                        )
-                finally:
-                    scan._fill_temp = real
-                blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
-                self.assertEqual(blob, b"-- current\n")
-                self.assertEqual(mode, 0o644)
-                self.assertEqual(scan._identity_or_none(directory, name), before)
-                self.assertEqual(os.listdir(tmp), [name])
+                with self.assertRaises(scan.ScanError) as caught:
+                    scan.panel_hotkey(str(home), True)
+                self.assertIn("config errors", str(caught.exception))
             finally:
-                os.close(directory)
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual(bindings.read_bytes(), b"-- personal\n")
+            self.assertEqual(bindings.stat().st_ino, before)
+            loader = home / ".local" / "state" / "hypr" / "bindings.lua"
+            self.assertEqual(loader.read_bytes(), scan.PANEL_BIND_LUA)
 
-    def test_a_save_during_rollback_is_kept(self):
+    def test_setting_the_hotkey_reloads_and_leaves_user_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            home, bindings = self._bindings_home(tmp, b"-- personal\n")
+            before = bindings.stat().st_ino
+            calls = []
+
+            def hyprctl(args, timeout, limit):
+                calls.append(list(args))
+                return b""
+
+            real_live = scan.live_panel_chord
+            real_hypr = scan._hyprctl
+            scan.live_panel_chord = lambda: False
+            scan._hyprctl = hyprctl
             try:
-                name = "bindings.lua"
-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
-                os.write(fd, b"-- current\n")
-                os.close(fd)
-                state = {"ident": None}
-
-                def plant(dirfd, entry):
-                    token = os.urandom(4).hex()
-                    planted = ".editor.%s" % token
-                    out = os.open(
-                        planted, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                        0o644, dir_fd=dirfd,
-                    )
-                    os.write(out, b"-- newest during rollback\n")
-                    os.close(out)
-                    os.rename(planted, entry, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-                    state["ident"] = scan._identity_or_none(dirfd, entry)
-
-                real, wrapped = self._gate_second_snapshot(plant)
-                scan._snapshot_shared = wrapped
-                try:
-                    self.assertFalse(scan.replace_if_current(
-                        directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
-                    ))
-                finally:
-                    scan._snapshot_shared = real
-                self.assertEqual(scan._identity_or_none(directory, name), state["ident"])
-                blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
-                self.assertEqual(blob, b"-- newest during rollback\n")
-                self.assertEqual(os.listdir(tmp), [name])
+                got, wrote = scan.panel_hotkey(str(home), True)
+                self.assertEqual((got, wrote), ("ours", True))
+                self.assertEqual(calls, [["configerrors"], ["reload"], ["configerrors"]])
+                calls.clear()
+                again, wrote_again = scan.panel_hotkey(str(home), False)
+                self.assertEqual((again, wrote_again), ("ours", False))
+                self.assertEqual(calls, [])
             finally:
-                os.close(directory)
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual(bindings.read_bytes(), b"-- personal\n")
+            self.assertEqual(bindings.stat().st_ino, before)
+            loader = home / ".local" / "state" / "hypr" / "bindings.lua"
+            self.assertEqual(loader.read_bytes(), scan.PANEL_BIND_LUA)
+            self.assertEqual(stat.S_IMODE(loader.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((home / ".local" / "state" / "hypr").stat().st_mode), 0o700)
+
+    def test_an_existing_state_module_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, bindings = self._bindings_home(tmp, b"-- personal\n")
+            state_path = home / ".local" / "state" / "hypr"
+            state_path.mkdir(parents=True)
+            foreign = state_path / "bindings.lua"
+            foreign.write_bytes(b"-- user module\n")
+            foreign.chmod(0o644)
+            before = foreign.stat().st_ino
+            config = os.open(home / ".config" / "hypr", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            state = os.open(state_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                got, wrote = scan.install_panel_bind(config, state, True)
+                self.assertEqual((got, wrote), ("broken", False))
+                self.assertEqual(foreign.read_bytes(), b"-- user module\n")
+                self.assertEqual(foreign.stat().st_ino, before)
+                self.assertEqual(bindings.read_bytes(), b"-- personal\n")
+            finally:
+                os.close(config)
+                os.close(state)
 
 
 class CancelTests(unittest.TestCase):
