@@ -356,17 +356,20 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
+                before = scan._identity_or_none(directory, name)
                 self.assertFalse(scan.replace_if_current(
                     directory, name, b"-- stale\n", b"-- stale\nplus\n", scan.MAX_BINDINGS
                 ))
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- current\n")
+                self.assertEqual(scan._identity_or_none(directory, name), before)
                 self.assertTrue(scan.replace_if_current(
                     directory, name, blob, blob + b"next\n", scan.MAX_BINDINGS
                 ))
                 blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- current\nnext\n")
                 self.assertEqual(mode, 0o644)
+                self.assertNotEqual(scan._identity_or_none(directory, name), before)
                 self.assertTrue(scan.replace_if_current(
                     directory, name, blob, b"-- current\n", scan.MAX_BINDINGS
                 ))
@@ -403,6 +406,18 @@ class HotkeyTests(unittest.TestCase):
             finally:
                 os.close(directory)
 
+    def _gate_second_snapshot(self, plant):
+        real = scan._snapshot_shared
+        state = {"calls": 0}
+
+        def wrapped(dirfd, entry, limit):
+            state["calls"] += 1
+            if state["calls"] == 2:
+                plant(dirfd, entry)
+            return real(dirfd, entry, limit)
+
+        return real, wrapped
+
     def test_an_intervening_save_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -411,26 +426,24 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
-                real = scan._confirm_current
-                state = {"done": False}
+                before = scan._identity_or_none(directory, name)
 
-                def rewrite_then_confirm(dirfd, handle, entry, ident, expected, limit):
-                    if not state["done"]:
-                        state["done"] = True
-                        out = os.open(entry, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
-                        os.write(out, b"-- newer from editor\n")
-                        os.close(out)
-                    return real(dirfd, handle, entry, ident, expected, limit)
+                def rewrite(dirfd, entry):
+                    out = os.open(entry, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+                    os.write(out, b"-- newer from editor\n")
+                    os.close(out)
 
-                scan._confirm_current = rewrite_then_confirm
+                real, wrapped = self._gate_second_snapshot(rewrite)
+                scan._snapshot_shared = wrapped
                 try:
                     self.assertFalse(scan.replace_if_current(
                         directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
                     ))
                 finally:
-                    scan._confirm_current = real
+                    scan._snapshot_shared = real
                 blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- newer from editor\n")
+                self.assertEqual(scan._identity_or_none(directory, name), before)
                 self.assertEqual(os.listdir(tmp), [name])
             finally:
                 os.close(directory)
@@ -443,24 +456,51 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
-                real = scan._confirm_current
-                state = {"done": False}
 
-                def delete_then_confirm(dirfd, handle, entry, ident, expected, limit):
-                    if not state["done"]:
-                        state["done"] = True
-                        os.unlink(entry, dir_fd=dirfd)
-                    return real(dirfd, handle, entry, ident, expected, limit)
+                def delete(dirfd, entry):
+                    os.unlink(entry, dir_fd=dirfd)
 
-                scan._confirm_current = delete_then_confirm
+                real, wrapped = self._gate_second_snapshot(delete)
+                scan._snapshot_shared = wrapped
                 try:
                     self.assertFalse(scan.replace_if_current(
                         directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
                     ))
                 finally:
-                    scan._confirm_current = real
+                    scan._snapshot_shared = real
                 self.assertIsNone(scan.read_shared(directory, name, scan.MAX_BINDINGS))
                 self.assertEqual(os.listdir(tmp), [])
+            finally:
+                os.close(directory)
+
+    def test_a_failed_write_leaves_the_live_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                name = "bindings.lua"
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
+                os.write(fd, b"-- current\n")
+                os.close(fd)
+                before = scan._identity_or_none(directory, name)
+                real = scan._fill_temp
+
+                def partial_then_fail(handle, _data):
+                    os.write(handle, b"PARTIAL")
+                    raise scan.ScanError("short write")
+
+                scan._fill_temp = partial_then_fail
+                try:
+                    with self.assertRaises(scan.ScanError):
+                        scan.replace_if_current(
+                            directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
+                        )
+                finally:
+                    scan._fill_temp = real
+                blob, mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
+                self.assertEqual(blob, b"-- current\n")
+                self.assertEqual(mode, 0o644)
+                self.assertEqual(scan._identity_or_none(directory, name), before)
+                self.assertEqual(os.listdir(tmp), [name])
             finally:
                 os.close(directory)
 
@@ -472,34 +512,28 @@ class HotkeyTests(unittest.TestCase):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644, dir_fd=directory)
                 os.write(fd, b"-- current\n")
                 os.close(fd)
-                real = scan._write_inode
-                state = {"done": False, "ident": None}
+                state = {"ident": None}
 
-                def plant(dirfd, payload):
+                def plant(dirfd, entry):
                     token = os.urandom(4).hex()
                     planted = ".editor.%s" % token
                     out = os.open(
                         planted, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                         0o644, dir_fd=dirfd,
                     )
-                    os.write(out, payload)
+                    os.write(out, b"-- newest during rollback\n")
                     os.close(out)
-                    os.rename(planted, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
-                    state["ident"] = scan._identity_or_none(dirfd, name)
+                    os.rename(planted, entry, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+                    state["ident"] = scan._identity_or_none(dirfd, entry)
 
-                def save_then_write(handle, data):
-                    if not state["done"]:
-                        state["done"] = True
-                        plant(directory, b"-- newest during rollback\n")
-                    return real(handle, data)
-
-                scan._write_inode = save_then_write
+                real, wrapped = self._gate_second_snapshot(plant)
+                scan._snapshot_shared = wrapped
                 try:
                     self.assertFalse(scan.replace_if_current(
                         directory, name, b"-- current\n", b"-- current\nplus\n", scan.MAX_BINDINGS
                     ))
                 finally:
-                    scan._write_inode = real
+                    scan._snapshot_shared = real
                 self.assertEqual(scan._identity_or_none(directory, name), state["ident"])
                 blob, _mode = scan.read_shared(directory, name, scan.MAX_BINDINGS)
                 self.assertEqual(blob, b"-- newest during rollback\n")

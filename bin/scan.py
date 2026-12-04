@@ -9,7 +9,6 @@ before any program runs.
 
 import datetime
 import errno
-import fcntl
 import ipaddress
 import json
 import os
@@ -1350,75 +1349,110 @@ def _read_fd(fd, limit):
     return blob
 
 
-def _confirm_current(dirfd, fd, name, ident, expected, limit):
-    """True when name is still ident and that inode is still the expected bytes.
+def _snapshot_shared(dirfd, name, limit):
+    """Return the live bytes, mode, and inode, or None when the name is gone.
 
-    This is the last check before the first write. A false result means the
-    live file has not been modified.
+    None also means the name changed while it was being read. The caller
+    leaves that file in place.
     """
-    if _identity_or_none(dirfd, name) != ident:
-        return False
+    if not _ok_component(name):
+        raise ScanError("refusing bindings")
     try:
-        blob = _read_fd(fd, limit)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    except FileNotFoundError:
+        return None
     except OSError:
-        return False
-    if len(blob) > limit or blob != expected:
-        return False
-    return _identity_or_none(dirfd, name) == ident
+        raise ScanError("refusing bindings")
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > limit):
+            raise ScanError("refusing bindings")
+        os.set_blocking(fd, True)
+        blob = _read_fd(fd, limit)
+        if len(blob) > limit:
+            raise ScanError("refusing bindings")
+        again = os.fstat(fd)
+        ident = (info.st_dev, info.st_ino)
+        if (again.st_dev, again.st_ino) != ident or again.st_size != len(blob):
+            return None
+        if _identity_or_none(dirfd, name) != ident:
+            return None
+        return blob, info.st_mode & 0o777, ident
+    finally:
+        os.close(fd)
 
 
-def _write_inode(fd, data):
-    os.lseek(fd, 0, os.SEEK_SET)
+def _fill_temp(fd, data):
     view = memoryview(data)
     while view:
         written = os.write(fd, view)
         if written <= 0:
             raise ScanError("short write")
         view = view[written:]
-    os.ftruncate(fd, len(data))
     os.fsync(fd)
 
 
-def replace_if_current(dirfd, name, expected, data, limit):
-    """Write data only while this inode still holds the expected bytes.
+def _write_temp(dirfd, name, data, mode):
+    """Create a finished sibling. The live name is not opened for write."""
+    tmp = ".%s.%s.tmp" % (name, os.urandom(8).hex())
+    if not _ok_component(tmp):
+        raise ScanError("refusing bindings")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dirfd)
+    try:
+        os.fchmod(fd, mode)
+        _fill_temp(fd, data)
+        return tmp
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
 
-    The directory entry is never renamed. A newer inode at that name stays
-    the live file, and this update fails without moving it. Changed bytes
-    are rejected before the first write.
+
+def replace_if_current(dirfd, name, expected, data, limit):
+    """Publish data only when name still has these bytes.
+
+    The new file is synced before it is published. It replaces the directory
+    entry only while that entry is still the inode and bytes just read. The
+    live inode is never written and never renamed aside. A changed file stays
+    where it is.
     """
     if not isinstance(expected, bytes) or not isinstance(data, bytes):
         return False
     if not _ok_component(name) or len(data) > limit or len(expected) > limit or b"\x00" in data:
         raise ScanError("refusing bindings")
-    try:
-        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
-    except FileNotFoundError:
+    current = _snapshot_shared(dirfd, name, limit)
+    if current is None:
         return False
-    except OSError:
-        raise ScanError("refusing bindings")
+    blob, mode, ident = current
+    if blob != expected:
+        return False
+    tmp = _write_temp(dirfd, name, data, mode)
+    published = False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError:
-            raise ScanError("refusing bindings")
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > limit):
-            raise ScanError("refusing bindings")
-        os.set_blocking(fd, True)
-        ident = (info.st_dev, info.st_ino)
-        if not _confirm_current(dirfd, fd, name, ident, expected, limit):
+        current = _snapshot_shared(dirfd, name, limit)
+        if current is None:
             return False
-        _write_inode(fd, data)
-        if _identity_or_none(dirfd, name) != ident:
+        blob, _mode, ident_now = current
+        if blob != expected or ident_now != ident:
             return False
-        return True
-    finally:
+        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        published = True
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.fsync(dirfd)
         except OSError:
             pass
-        os.close(fd)
+        return True
+    finally:
+        if not published:
+            try:
+                os.unlink(tmp, dir_fd=dirfd)
+            except OSError:
+                pass
 
 
 def binds_include_panel_chord(blob):
@@ -1503,7 +1537,7 @@ def live_panel_chord():
 
 
 def _append_fresh_hotkey(dirfd):
-    """Append the block in place when a new read is still current."""
+    """Publish the block when a new read is still the live file."""
     for _attempt in (1, 2):
         loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
         if loaded is None:
@@ -1520,7 +1554,7 @@ def _append_fresh_hotkey(dirfd):
 
 
 def _drop_fresh_hotkey(dirfd):
-    """Remove one exact block from the current inode. A replaced file is left alone."""
+    """Remove one exact block by publishing that edit. A replaced file is left alone."""
     for _attempt in (1, 2):
         loaded = read_shared(dirfd, BINDINGS_NAME, MAX_BINDINGS)
         if loaded is None:
