@@ -294,17 +294,24 @@ class ToolTests(unittest.TestCase):
 
 
 class HotkeyTests(unittest.TestCase):
-    def test_legacy_block_is_ours_and_personal_bindings_run_first(self):
+    def test_legacy_block_is_ours_and_the_loader_waits_for_parsed_binds(self):
         self.assertEqual(scan.classify_bindings(scan.HOTKEY_BLOCK), "ours")
         lua = scan.PANEL_BIND_LUA.decode("ascii")
         self.assertLess(lua.index("dofile(path)"), lua.index("o.bind("))
         self.assertEqual(lua.count("o.bind("), 1)
+        self.assertIn('hl.on("config.reloaded"', lua)
         self.assertIn('panel = "io.github.07dcolem.mellow-ip-scan"', lua)
+        self.assertNotIn("string.find", lua)
+        self.assertNotIn("io.open", lua)
         self.assertNotIn("toggleWindow", lua)
         self.assertNotIn("\x00", lua)
 
     def test_refuses_a_taken_or_edited_block(self):
         self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + N", "Other", "true")\n'), "taken")
+        self.assertEqual(scan.classify_bindings('o.bind("ALT + SUPER + N", "Other", "true")\n'), "taken")
+        self.assertEqual(scan.classify_bindings('hl.bind("WIN + MOD1 + n", function() end)\n'), "taken")
+        self.assertEqual(scan.classify_bindings("-- remember META+ALT+N\n"), "taken")
+        self.assertEqual(scan.classify_bindings('o.bind("SUPER + SHIFT + ALT + N", "Other", "true")\n'), "free")
         self.assertEqual(scan.classify_bindings("-- remember SUPER + ALT + N\n"), "taken")
         self.assertEqual(scan.classify_bindings(scan.HOTKEY_BLOCK + scan.HOTKEY_BLOCK), "broken")
         mutated = scan.HOTKEY_BLOCK.replace("Mellow IP Scan", "Other")
@@ -427,12 +434,15 @@ class HotkeyTests(unittest.TestCase):
             finally:
                 os.close(directory)
 
+    def _loader(self, home):
+        return Path(home) / ".local" / "state" / "default" / "hypr" / "helpers.lua"
+
     def test_install_does_not_rename_user_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, bindings = self._bindings_home(tmp, b"-- personal\n")
             before = bindings.stat().st_ino
             config = os.open(home / ".config" / "hypr", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            state_path = home / ".local" / "state" / "hypr"
+            state_path = home / ".local" / "state" / "default" / "hypr"
             state_path.mkdir(parents=True)
             state = os.open(state_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             real_rename = os.rename
@@ -450,14 +460,14 @@ class HotkeyTests(unittest.TestCase):
                 self.assertEqual(bindings.read_bytes(), b"-- personal\n")
                 self.assertEqual(bindings.stat().st_ino, before)
                 self.assertEqual(bindings.stat().st_mode & 0o777, 0o644)
-                loader = state_path / "bindings.lua"
+                loader = state_path / "helpers.lua"
                 loader_inode = loader.stat().st_ino
                 self.assertEqual(loader.read_bytes(), scan.PANEL_BIND_LUA)
                 self.assertEqual(loader.stat().st_mode & 0o777, 0o600)
                 again, wrote_again = scan.install_panel_bind(config, state, True)
                 self.assertEqual((again, wrote_again), ("ours", False))
                 self.assertEqual(loader.stat().st_ino, loader_inode)
-                self.assertEqual(os.listdir(state_path), ["bindings.lua"])
+                self.assertEqual(os.listdir(state_path), ["helpers.lua"])
             finally:
                 os.rename = real_rename
                 os.close(config)
@@ -485,7 +495,7 @@ class HotkeyTests(unittest.TestCase):
             self.assertEqual((got, wrote), ("taken", False))
             self.assertEqual(bindings.read_bytes(), saved)
             self.assertEqual(bindings.stat().st_ino, before)
-            self.assertFalse((home / ".local" / "state" / "hypr" / "bindings.lua").exists())
+            self.assertFalse(self._loader(home).exists())
 
     def test_reload_errors_leave_the_new_file_and_the_user_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -514,8 +524,27 @@ class HotkeyTests(unittest.TestCase):
                 scan._hyprctl = real_hypr
             self.assertEqual(bindings.read_bytes(), b"-- personal\n")
             self.assertEqual(bindings.stat().st_ino, before)
-            loader = home / ".local" / "state" / "hypr" / "bindings.lua"
+            loader = self._loader(home)
             self.assertEqual(loader.read_bytes(), scan.PANEL_BIND_LUA)
+
+    def test_an_equivalent_chord_in_bindings_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = b'o.bind("ALT + SUPER + N", "Personal", "true")\n'
+            home, bindings = self._bindings_home(tmp, saved)
+            before = bindings.stat().st_ino
+            real_live = scan.live_panel_chord
+            real_hypr = scan._hyprctl
+            scan.live_panel_chord = lambda: False
+            scan._hyprctl = lambda args, timeout, limit: b""
+            try:
+                got, wrote = scan.panel_hotkey(str(home), True)
+            finally:
+                scan.live_panel_chord = real_live
+                scan._hyprctl = real_hypr
+            self.assertEqual((got, wrote), ("taken", False))
+            self.assertEqual(bindings.read_bytes(), saved)
+            self.assertEqual(bindings.stat().st_ino, before)
+            self.assertFalse(self._loader(home).exists())
 
     def test_setting_the_hotkey_reloads_and_leaves_user_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,17 +573,17 @@ class HotkeyTests(unittest.TestCase):
                 scan._hyprctl = real_hypr
             self.assertEqual(bindings.read_bytes(), b"-- personal\n")
             self.assertEqual(bindings.stat().st_ino, before)
-            loader = home / ".local" / "state" / "hypr" / "bindings.lua"
+            loader = self._loader(home)
             self.assertEqual(loader.read_bytes(), scan.PANEL_BIND_LUA)
             self.assertEqual(stat.S_IMODE(loader.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE((home / ".local" / "state" / "hypr").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(loader.parent.stat().st_mode), 0o700)
 
     def test_an_existing_state_module_is_not_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, bindings = self._bindings_home(tmp, b"-- personal\n")
-            state_path = home / ".local" / "state" / "hypr"
+            state_path = home / ".local" / "state" / "default" / "hypr"
             state_path.mkdir(parents=True)
-            foreign = state_path / "bindings.lua"
+            foreign = state_path / "helpers.lua"
             foreign.write_bytes(b"-- user module\n")
             foreign.chmod(0o644)
             before = foreign.stat().st_ino
@@ -569,6 +598,104 @@ class HotkeyTests(unittest.TestCase):
             finally:
                 os.close(config)
                 os.close(state)
+
+    def _run_loader(self, scenario):
+        lua = "/usr/bin/lua5.4" if os.path.exists("/usr/bin/lua5.4") else "/usr/bin/lua"
+        script = r"""
+            package.path = "/usr/share/omarchy/?.lua;" .. package.path
+            local scenario = os.getenv("MELLOW_CASE")
+            local registered = {}
+            local handlers = {}
+            local timers = {}
+            local MODS = {
+              SHIFT = 1, CAPS = 2, CTRL = 4, CONTROL = 4, ALT = 8, MOD1 = 8,
+              MOD2 = 16, MOD3 = 32, SUPER = 64, WIN = 64, LOGO = 64, MOD4 = 64,
+              META = 64, MOD5 = 128,
+            }
+            local function parse(keys)
+              local mask, key = 0, nil
+              for part in string.gmatch(keys, "[^+]+") do
+                local token = string.upper(string.gsub(part, "^%s*(.-)%s*$", "%1"))
+                local bit = MODS[token]
+                if bit then mask = mask + bit else key = token end
+              end
+              return key, mask
+            end
+            hl = {
+              dsp = { exec_cmd = function(cmd) return { cmd = cmd } end },
+              on = function(name, fn)
+                handlers[name] = handlers[name] or {}
+                handlers[name][#handlers[name] + 1] = fn
+              end,
+              timer = function(fn, opts)
+                timers[#timers + 1] = fn
+              end,
+            }
+            function hl.bind(keys, dispatcher, opts)
+              local key, mask = parse(keys)
+              local row = {
+                key = key, modmask = mask, description = opts and opts.description,
+                submap = "", mouse = false, display_key = keys,
+              }
+              registered[#registered + 1] = row
+              return row
+            end
+            dofile(os.getenv("MELLOW_LOADER"))
+            local function finish()
+              local list = handlers["config.reloaded"] or {}
+              for index = 1, #list do list[index]() end
+              local queued = timers
+              timers = {}
+              for index = 1, #queued do queued[index]() end
+            end
+            if scenario == "equivalent" then
+              o.bind("ALT + SUPER + N", "Personal", "true")
+            elseif scenario == "other-file" then
+              o.bind("WIN + MOD1 + n", "From input.lua", "true")
+            elseif scenario == "later-handler" then
+              hl.on("config.reloaded", function()
+                o.bind("META + ALT + N", "After reload", "true")
+              end)
+            elseif scenario == "old-loader" then
+              o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
+              o.bind("ALT + SUPER + N", "Personal", "true")
+            elseif scenario == "free" then
+              o.bind("SUPER + ALT + M", "Something else", "true")
+            else
+              error("unknown case")
+            end
+            finish()
+            local mellow, personal = 0, 0
+            for index = 1, #registered do
+              local row = registered[index]
+              if row.description == "Mellow IP Scan" then
+                mellow = mellow + 1
+              else
+                personal = personal + 1
+              end
+            end
+            io.write(string.format("mellow=%d personal=%d\n", mellow, personal))
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            loader = Path(tmp) / "helpers.lua"
+            loader.write_bytes(scan.PANEL_BIND_LUA)
+            env = os.environ.copy()
+            env["MELLOW_CASE"] = scenario
+            env["MELLOW_LOADER"] = str(loader)
+            env["OMARCHY_PATH"] = "/usr/share/omarchy"
+            result = subprocess.run(
+                [lua, "-"], input=textwrap.dedent(script).encode("utf-8"),
+                capture_output=True, env=env, timeout=10, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        return result.stdout.decode("utf-8", "replace").strip()
+
+    def test_equivalent_or_later_bind_takes_the_chord(self):
+        self.assertEqual(self._run_loader("equivalent"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("other-file"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("later-handler"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("old-loader"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("free"), "mellow=1 personal=1")
 
 
 class CancelTests(unittest.TestCase):

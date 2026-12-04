@@ -3,7 +3,7 @@
 ## 0.1.3
 
 - Stopping a scan records the cancel in the signal handler and stops the ping, name-lookup, and port-check programs from another thread. The handler does not take the cleanup lock and does not wait on those programs.
-- Setting Super+Alt+N does not write `~/.config/hypr/bindings.lua`. It creates `~/.local/state/hypr/bindings.lua` only when that path is absent. That file runs your bindings, then adds the chord when your file does not already name it. An existing file at that path is left in place.
+- Setting Super+Alt+N does not write `~/.config/hypr/bindings.lua`. It creates `~/.local/state/default/hypr/helpers.lua` only when that path is absent. That file runs Omarchy's helpers, then adds the chord after the rest of the config has loaded, and only when Hyprland has not already registered Super+Alt+N in any spelling or file. An existing file at that path is left in place. An older `~/.local/state/hypr/bindings.lua` is not replaced.
 - The dropdown is wide enough for the whole key line. `w wake` stays on screen.
 - In the host list, the selected row keeps the stronger fill. The row under the pointer uses the lighter hover fill, in the dropdown and the window.
 - In the full window, name, vendor, and ports grow to the longest value, then share the width that is left. Latency, MAC, and source stay as wide as a full value. Ports stays on its header until a host has an open port. The dropdown still hides a column that does not fit.

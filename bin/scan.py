@@ -1241,41 +1241,115 @@ HOTKEY_END = "-- mellow-ip-scan: end"
 HOTKEY_BLOCK = HOTKEY_BEGIN + "\n" + HOTKEY_BODY + "\n" + HOTKEY_END + "\n"
 BINDINGS_DIR = (".config", "hypr")
 BINDINGS_NAME = "bindings.lua"
-# Omarchy loads ~/.local/state/?.lua before ~/.config/?.lua. This name is
-# hypr.bindings. It is created only when absent, then left in place.
-BIND_STATE_DIR = (".local", "state", "hypr")
-BIND_STATE_NAME = "bindings.lua"
+# Omarchy loads ~/.local/state/?.lua before its own modules. This name is
+# default.hypr.helpers. It is created only when absent, then left in place.
+BIND_STATE_DIR = (".local", "state", "default", "hypr")
+BIND_STATE_NAME = "helpers.lua"
 MAX_BINDINGS = 256 * 1024
 HYPRCTL = "/usr/bin/hyprctl"
 # linux/fs.h. renameat2 fails with EEXIST when the destination name exists.
 RENAME_NOREPLACE = 1
-# Hyprland: SUPER is bit 6, ALT is bit 3.
+# Hyprland: SUPER is bit 6, ALT is bit 3. Aliases share those bits.
 PANEL_CHORD_MASK = (1 << 6) | (1 << 3)
-# dofile runs the user's bindings first. The extra bind is skipped when that
-# file already names the chord, so a later save of it is what Hyprland loads.
+_MOD_BITS = {
+    "SHIFT": 1 << 0,
+    "CAPS": 1 << 1,
+    "CTRL": 1 << 2,
+    "CONTROL": 1 << 2,
+    "ALT": 1 << 3,
+    "MOD1": 1 << 3,
+    "MOD2": 1 << 4,
+    "MOD3": 1 << 5,
+    "SUPER": 1 << 6,
+    "WIN": 1 << 6,
+    "LOGO": 1 << 6,
+    "MOD4": 1 << 6,
+    "META": 1 << 6,
+    "MOD5": 1 << 7,
+}
+_CHORD_CHAIN = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\+\s*[A-Za-z_][A-Za-z0-9_]*)+"
+)
+# Helpers load before any bind. The chord is registered only after Hyprland
+# finishes the config, and only when no parsed bind already uses it.
 PANEL_BIND_LUA = b"""-- mellow-ip-scan: begin
 -- Created only when this path is absent. It is never replaced.
--- Personal bindings stay in ~/.config/hypr/bindings.lua and are run first.
-local path = (os.getenv("HOME") or "") .. "/.config/hypr/bindings.lua"
+-- Omarchy's helpers run first. The chord is added after every other file
+-- has registered its binds, and only when that parsed chord is absent.
+local path = (os.getenv("OMARCHY_PATH") or "/usr/share/omarchy") .. "/default/hypr/helpers.lua"
 dofile(path)
-local handle = io.open(path, "r")
-local body = ""
-if handle ~= nil then
-  body = handle:read("*a") or ""
-  handle:close()
+local seen = {}
+local pass_panel = false
+local added = false
+local original = hl.bind
+hl.bind = function(keys, dispatcher, opts)
+  if pass_panel ~= true and type(opts) == "table" and opts.description == "Mellow IP Scan"
+      and type(keys) == "string" and string.upper((string.gsub(keys, "%s+", ""))) == "SUPER+ALT+N" then
+    return nil
+  end
+  local bind = original(keys, dispatcher, opts)
+  if bind ~= nil then
+    seen[#seen + 1] = bind
+  end
+  return bind
 end
-if string.find(string.gsub(string.upper(body), "%s+", ""), "SUPER+ALT+N", 1, true) == nil then
+local MOD = 72
+local function chord_taken()
+  local index = 1
+  while index <= #seen do
+    local bind = seen[index]
+    local key = bind.key
+    local submap = bind.submap
+    if type(key) == "string" and string.upper(key) == "N" and bind.modmask == MOD
+        and (submap == nil or submap == "") and bind.mouse ~= true then
+      return true
+    end
+    index = index + 1
+  end
+  return false
+end
+local function consider()
+  if added or chord_taken() then
+    return
+  end
+  added = true
+  pass_panel = true
   o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
+  pass_panel = false
 end
+hl.on("config.reloaded", function()
+  hl.timer(consider, { timeout = 1, type = "oneshot" })
+end)
 -- mellow-ip-scan: end
 """
+
+
+def _chain_is_panel_chord(chain):
+    """True when a + chain is the panel chord in any Hyprland modifier spelling."""
+    mask = 0
+    key = None
+    for part in chain.split("+"):
+        token = part.strip().upper()
+        if not token:
+            return False
+        bit = _MOD_BITS.get(token)
+        if key is not None:
+            return False
+        if bit is None:
+            key = token
+            continue
+        mask |= bit
+    return key == "N" and mask == PANEL_CHORD_MASK
+
+
+def _line_names_panel_chord(line):
+    return any(_chain_is_panel_chord(chain) for chain in _CHORD_CHAIN.findall(line))
 
 
 def _chord_lines(text):
     count = 0
     for line in text.splitlines():
-        folded = "".join(line.split()).upper()
-        if "SUPER+ALT+N" in folded:
+        if _line_names_panel_chord(line):
             count += 1
     return count
 
@@ -1511,10 +1585,10 @@ def _state_bind_kind(state_dirfd):
 
 
 def install_panel_bind(config_dirfd, state_dirfd, write):
-    """Publish the loader only when its name is absent.
+    """Publish the helpers loader only when its name is absent.
 
     ~/.config/hypr/bindings.lua is read and never written. A legacy marked
-    block still counts as ours. An existing state file that is not this
+    block still counts as ours. An existing helpers file that is not this
     loader is left in place.
     """
     file_state = _bindings_file_state(config_dirfd)
