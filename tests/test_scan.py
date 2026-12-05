@@ -310,6 +310,10 @@ class HotkeyTests(unittest.TestCase):
         self.assertIn('panel = "io.github.07dcolem.mellow-ip-scan"', lua)
         self.assertIn("display_key", lua)
         self.assertIn("keycode", lua)
+        self.assertIn('dispatcher.panel == "io.github.07dcolem.mellow-ip-scan"', lua)
+        self.assertNotIn("opts.description", lua)
+        self.assertNotIn("description ==", lua)
+        self.assertNotIn("or 57", lua)
         self.assertNotIn("string.find", lua)
         self.assertNotIn("io.open", lua)
         self.assertNotIn("io.popen", lua)
@@ -317,8 +321,9 @@ class HotkeyTests(unittest.TestCase):
         self.assertNotIn("toggleWindow", lua)
         self.assertNotIn("\x00", lua)
         qml = (ROOT / "Service.qml").read_text(encoding="utf-8")
-        self.assertIn("hotkeyUpgradeStarted", qml)
-        self.assertIn("row.upgrade === true", qml)
+        self.assertNotIn("hotkeyUpgradeStarted", qml)
+        self.assertNotIn("upgrade", qml)
+        self.assertNotIn("legacy_loader_upgrade", (ROOT / "bin" / "scan.py").read_text(encoding="utf-8"))
 
     def test_refuses_a_taken_or_edited_block(self):
         self.assertEqual(scan.classify_bindings('o.bind("SUPER + ALT + N", "Other", "true")\n'), "taken")
@@ -734,13 +739,11 @@ class HotkeyTests(unittest.TestCase):
 
             os.rename = record
             try:
-                self.assertTrue(scan.legacy_loader_upgrade(str(home)))
                 quiet, wrote_quiet = scan.panel_hotkey(str(home), False)
                 self.assertEqual((quiet, wrote_quiet), ("ours", False))
                 self.assertFalse(self._loader(home).exists())
                 got, wrote = scan.panel_hotkey(str(home), True)
                 self.assertEqual((got, wrote), ("ours", True))
-                self.assertFalse(scan.legacy_loader_upgrade(str(home)))
                 loader = self._loader(home)
                 loader_inode = loader.stat().st_ino
                 again, wrote_again = scan.panel_hotkey(str(home), True)
@@ -799,7 +802,6 @@ class HotkeyTests(unittest.TestCase):
             real_live, real_hypr = self._quiet_hypr(lambda: False)
             try:
                 got, wrote = scan.panel_hotkey(str(home), True)
-                self.assertFalse(scan.legacy_loader_upgrade(str(home)))
             finally:
                 scan.live_panel_chord = real_live
                 scan._hyprctl = real_hypr
@@ -808,10 +810,18 @@ class HotkeyTests(unittest.TestCase):
             self.assertEqual(foreign.stat().st_ino, before)
             self.assertEqual(bindings.read_bytes(), saved)
 
-    def _run_loader(self, scenario, layout="us", variant="", keys=""):
-        lua = "/usr/bin/lua5.4" if os.path.exists("/usr/bin/lua5.4") else "/usr/bin/lua"
+    def _lua_binary(self):
+        for candidate in ("/usr/bin/lua5.4", "/usr/bin/lua"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    def _run_loader(self, scenario, layout="us", variant="", keys="", keyboard="ok"):
+        lua = self._lua_binary()
+        if lua is None:
+            self.skipTest("lua is not installed")
         script = r"""
-            package.path = (os.getenv("MELLOW_FAKE") or "") .. "/?.lua;/usr/share/omarchy/?.lua;" .. package.path
+            package.path = (os.getenv("MELLOW_FAKE") or "") .. "/?.lua;" .. package.path
             local scenario = os.getenv("MELLOW_CASE")
             local registered = {}
             local handlers = {}
@@ -844,7 +854,8 @@ class HotkeyTests(unittest.TestCase):
               local key, mask = parse(keys)
               local row = {
                 key = key, modmask = mask, description = opts and opts.description,
-                submap = "", mouse = false, display_key = keys, keycode = 0,
+                dispatcher = dispatcher, submap = "", mouse = false,
+                display_key = keys, keycode = 0,
               }
               -- Hyprland stores code:N as an empty key and keycode 0. The
               -- display string is the only place the code survives.
@@ -893,6 +904,10 @@ class HotkeyTests(unittest.TestCase):
               o.bind("SUPER + ALT + code:57", "Personal", "true")
             elseif scenario == "free" then
               o.bind("SUPER + ALT + M", "Something else", "true")
+            elseif scenario == "desc-key" then
+              o.bind("SUPER + ALT + N", "Mellow IP Scan", "true")
+            elseif scenario == "desc-other" then
+              o.bind("SUPER + ALT + M", "Mellow IP Scan", "true")
             elseif scenario == "bind" then
               o.bind(os.getenv("MELLOW_BIND"), "Personal", "true")
             else
@@ -902,7 +917,11 @@ class HotkeyTests(unittest.TestCase):
             local mellow, personal = 0, 0
             for index = 1, #registered do
               local row = registered[index]
-              if row.description == "Mellow IP Scan" then
+              local cmd = ""
+              if type(row.dispatcher) == "table" and type(row.dispatcher.cmd) == "string" then
+                cmd = row.dispatcher.cmd
+              end
+              if string.sub(cmd, 1, 6) == "panel:" then
                 mellow = mellow + 1
               else
                 personal = personal + 1
@@ -913,19 +932,53 @@ class HotkeyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             loader = Path(tmp) / "helpers.lua"
             loader.write_bytes(scan.PANEL_BIND_LUA)
-            keyboard = Path(tmp) / "default" / "hypr"
-            keyboard.mkdir(parents=True)
-            (keyboard / "keyboard.lua").write_text(
-                "local keyboard = {}\n"
-                "function keyboard.selected()\n"
-                "  return {\n"
-                "    XKBLAYOUT = os.getenv(\"MELLOW_LAYOUT\") or \"us\",\n"
-                "    XKBVARIANT = os.getenv(\"MELLOW_VARIANT\") or \"\",\n"
-                "  }\n"
-                "end\n"
-                "return keyboard\n",
+            hypr = Path(tmp) / "default" / "hypr"
+            hypr.mkdir(parents=True)
+            (hypr / "helpers.lua").write_text(
+                "o = o or {}\n"
+                "function o.bind(keys, description, dispatcher, options)\n"
+                "  local opts = options or {}\n"
+                "  if description then opts.description = description end\n"
+                "  if type(dispatcher) == \"table\" and type(dispatcher.panel) == \"string\" then\n"
+                "    dispatcher = \"panel:\" .. dispatcher.panel\n"
+                "  end\n"
+                "  if type(dispatcher) == \"string\" then dispatcher = { cmd = dispatcher } end\n"
+                "  return hl.bind(keys, dispatcher, opts)\n"
+                "end\n",
                 encoding="utf-8",
             )
+            if keyboard == "ok":
+                (hypr / "keyboard.lua").write_text(
+                    "local keyboard = {}\n"
+                    "function keyboard.selected()\n"
+                    "  return {\n"
+                    "    XKBLAYOUT = os.getenv(\"MELLOW_LAYOUT\") or \"us\",\n"
+                    "    XKBVARIANT = os.getenv(\"MELLOW_VARIANT\") or \"\",\n"
+                    "  }\n"
+                    "end\n"
+                    "return keyboard\n",
+                    encoding="utf-8",
+                )
+            elif keyboard == "error":
+                (hypr / "keyboard.lua").write_text(
+                    "local keyboard = {}\n"
+                    "function keyboard.selected()\n"
+                    "  error(\"unavailable\")\n"
+                    "end\n"
+                    "return keyboard\n",
+                    encoding="utf-8",
+                )
+            elif keyboard == "empty":
+                (hypr / "keyboard.lua").write_text(
+                    "local keyboard = {}\n"
+                    "function keyboard.selected()\n"
+                    "  return {}\n"
+                    "end\n"
+                    "return keyboard\n",
+                    encoding="utf-8",
+                )
+            elif keyboard != "missing":
+                raise AssertionError(keyboard)
             env = os.environ.copy()
             env["MELLOW_CASE"] = scenario
             env["MELLOW_LOADER"] = str(loader)
@@ -933,7 +986,7 @@ class HotkeyTests(unittest.TestCase):
             env["MELLOW_LAYOUT"] = layout
             env["MELLOW_VARIANT"] = variant
             env["MELLOW_BIND"] = keys
-            env["OMARCHY_PATH"] = "/usr/share/omarchy"
+            env["OMARCHY_PATH"] = tmp
             result = subprocess.run(
                 [lua, "-"], input=textwrap.dedent(script).encode("utf-8"),
                 capture_output=True, env=env, timeout=10, check=False,
@@ -960,11 +1013,49 @@ class HotkeyTests(unittest.TestCase):
         self.assertEqual(self._run_loader("bind", "us", "dvorak", "SUPER + ALT + code:46"), "mellow=0 personal=1")
         self.assertEqual(self._run_loader("bind", "us", "dvorak", "SUPER + ALT + code:57"), "mellow=1 personal=1")
         self.assertEqual(self._run_loader("bind", "us", "colemak", "SUPER + ALT + code:44"), "mellow=0 personal=1")
-        self.assertEqual(self._run_loader("bind", "us", "rus", "SUPER + ALT + code:57"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "workman", "SUPER + ALT + code:44"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "workman", "SUPER + ALT + code:57"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "us", "dvorak-intl", "SUPER + ALT + code:46"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "fr", "", "SUPER + ALT + code:57"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "fr", "", "SUPER + ALT + code:34"), "mellow=1 personal=1")
+        self.assertEqual(self._run_loader("bind", "de", "", "SUPER + ALT + code:57"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("bind", "gb", "", "SUPER + ALT + code:34"), "mellow=1 personal=1")
         self.assertEqual(self._run_loader("bind", "ru", "dvorak", "SUPER + ALT + code:57"), "mellow=0 personal=1")
         self.assertEqual(self._run_loader("bind", "ru", "dvorak", "SUPER + ALT + code:46"), "mellow=1 personal=1")
         self.assertEqual(self._run_loader("bind", "ru,us", ",dvorak", "SUPER + ALT + code:46"), "mellow=0 personal=1")
         self.assertEqual(self._run_loader("bind", "ru,us", ",dvorak", "SUPER + ALT + code:57"), "mellow=1 personal=1")
+
+    def test_an_unlisted_layout_does_not_guess_a_keycode(self):
+        # Any code bind counts when the layout is not in the table, including
+        # webcam codes. A keysym chord is still added when no code bind exists.
+        for layout, variant in (("jp", ""), ("us", "intl"), ("us", "rus"), ("us", "chr"), ("de", "neo"), ("fr", "dvorak")):
+            self.assertEqual(
+                self._run_loader("bind", layout, variant, "SUPER + ALT + code:57"),
+                "mellow=0 personal=1",
+            )
+            self.assertEqual(
+                self._run_loader("bind", layout, variant, "SUPER + ALT + code:34"),
+                "mellow=0 personal=1",
+            )
+            self.assertEqual(self._run_loader("free", layout, variant), "mellow=1 personal=1")
+        self.assertEqual(
+            self._run_loader("bind", keys="SUPER + ALT + code:34", keyboard="missing"),
+            "mellow=0 personal=1",
+        )
+        self.assertEqual(self._run_loader("free", keyboard="missing"), "mellow=1 personal=1")
+        self.assertEqual(
+            self._run_loader("bind", keys="SUPER + ALT + code:34", keyboard="error"),
+            "mellow=0 personal=1",
+        )
+        self.assertEqual(
+            self._run_loader("bind", keys="SUPER + ALT + code:57", keyboard="empty"),
+            "mellow=0 personal=1",
+        )
+        self.assertEqual(self._run_loader("free", keyboard="empty"), "mellow=1 personal=1")
+
+    def test_a_personal_bind_is_not_swallowed_for_its_description(self):
+        self.assertEqual(self._run_loader("desc-key"), "mellow=0 personal=1")
+        self.assertEqual(self._run_loader("desc-other"), "mellow=1 personal=1")
 
 
 class CancelTests(unittest.TestCase):

@@ -1276,14 +1276,17 @@ _PANEL_KEYCODES = None
 _DETECTED_KEYCODES = None
 # Helpers load before any bind. The chord is registered only after Hyprland
 # finishes the config, and only when no parsed bind already uses it.
-# A code: bind counts when that keycode is N on the layout Hyprland binds
-# against. The loader does not call Hyprland and does not open a keymap.
+# A code: bind counts only for a layout in the loader's table. An unlisted
+# layout counts every code bind, so a personal shortcut is not missed.
+# The loader does not call Hyprland and does not open a keymap.
 PANEL_BIND_LUA = b"""-- mellow-ip-scan: begin
 -- Created only when this path is absent. It is never replaced.
 -- Omarchy's helpers run first. The chord is added after every other file
 -- has registered its binds, and only when that parsed chord is absent.
--- A code: bind counts when its keycode is the N key. The code is chosen
--- from the first layout, after Omarchy's non-Latin leading rule.
+-- A code: bind counts when its keycode is the N key on a listed layout.
+-- An unlisted layout counts every code bind. This plugin's panel id on
+-- the exact SUPER + ALT + N spelling is held back until that check.
+-- A personal bind is registered even when the description matches.
 local path = (os.getenv("OMARCHY_PATH") or "/usr/share/omarchy") .. "/default/hypr/helpers.lua"
 dofile(path)
 local seen = {}
@@ -1291,15 +1294,21 @@ local pass_panel = false
 local added = false
 local original = hl.bind
 hl.bind = function(keys, dispatcher, opts)
-  if pass_panel ~= true and type(opts) == "table" and opts.description == "Mellow IP Scan"
-      and type(keys) == "string" and string.upper((string.gsub(keys, "%s+", ""))) == "SUPER+ALT+N" then
-    return nil
-  end
   local bind = original(keys, dispatcher, opts)
   if bind ~= nil then
     seen[#seen + 1] = bind
   end
   return bind
+end
+local original_bind = o.bind
+o.bind = function(keys, description, dispatcher, options)
+  if pass_panel ~= true and type(dispatcher) == "table"
+      and dispatcher.panel == "io.github.07dcolem.mellow-ip-scan"
+      and type(keys) == "string"
+      and string.upper((string.gsub(keys, "%s+", ""))) == "SUPER+ALT+N" then
+    return nil
+  end
+  return original_bind(keys, description, dispatcher, options)
 end
 local MOD = 72
 local NON_LATIN = {
@@ -1310,9 +1319,11 @@ local NON_LATIN = {
   tj = true, ua = true,
 }
 local NON_LATIN_US = { chr = true, rus = true }
-local N_CODE = {
-  dvorak = 46, ["dvorak-intl"] = 46, ["dvorak-classic"] = 46,
-  ["dvorak-alt-intl"] = 46, colemak = 44, colemak_dh = 44, workman = 44,
+local KNOWN_N = {
+  ["us|"] = 57, ["fr|"] = 57, ["de|"] = 57, ["gb|"] = 57,
+  ["us|dvorak"] = 46, ["us|dvorak-intl"] = 46,
+  ["us|dvorak-classic"] = 46, ["us|dvorak-alt-intl"] = 46,
+  ["us|colemak"] = 44, ["us|colemak_dh"] = 44, ["us|workman"] = 44,
 }
 local function csv(text)
   local items = {}
@@ -1322,18 +1333,22 @@ local function csv(text)
   return items
 end
 local function resolved_n_keycode()
-  local layout, variant = "us", ""
   local ok, keyboard = pcall(require, "default.hypr.keyboard")
-  if ok and type(keyboard) == "table" and type(keyboard.selected) == "function" then
-    local selected = keyboard.selected()
-    if type(selected) == "table" then
-      layout = selected.XKBLAYOUT or "us"
-      variant = selected.XKBVARIANT or ""
-    end
+  if not ok or type(keyboard) ~= "table" or type(keyboard.selected) ~= "function" then
+    return nil
+  end
+  local selected_ok, selected = pcall(keyboard.selected)
+  if not selected_ok or type(selected) ~= "table" or type(selected.XKBLAYOUT) ~= "string" then
+    return nil
+  end
+  local layout = selected.XKBLAYOUT
+  local variant = selected.XKBVARIANT
+  if type(variant) ~= "string" then
+    variant = ""
   end
   local layouts = csv(layout)
   local variants = csv(variant)
-  local first = layouts[1] or "us"
+  local first = layouts[1] or ""
   local first_variant = variants[1] or ""
   if NON_LATIN[first] then
     local us_variant = ""
@@ -1358,12 +1373,21 @@ local function resolved_n_keycode()
     first = "us"
     first_variant = us_variant
   end
-  if (first == "us" or first == "") and NON_LATIN_US[first_variant] == true then
-    return 0
+  if first == "" then
+    return nil
   end
-  return N_CODE[first_variant] or 57
+  return KNOWN_N[first .. "|" .. first_variant]
 end
 local n_key = resolved_n_keycode()
+local function same_code(number)
+  if type(number) ~= "number" or number == 0 then
+    return false
+  end
+  if n_key == nil then
+    return true
+  end
+  return number == n_key
+end
 local function last_token(text)
   local last = nil
   for part in string.gmatch(text, "[^+]+") do
@@ -1381,8 +1405,7 @@ local function chord_taken()
       if type(key) == "string" and string.upper(key) == "N" then
         return true
       end
-      local code = bind.keycode
-      if n_key ~= 0 and type(code) == "number" and code == n_key and code ~= 0 then
+      if same_code(bind.keycode) then
         return true
       end
       local shown = bind.display_key
@@ -1396,8 +1419,7 @@ local function chord_taken()
           return true
         end
         local digits = string.match(upper, "^CODE:(%d+)$")
-        local number = tonumber(digits or "") or 0
-        if n_key ~= 0 and number == n_key and number ~= 0 then
+        if same_code(tonumber(digits or "")) then
           return true
         end
       end
@@ -1924,10 +1946,11 @@ def install_panel_bind(config_dirfd, state_dirfd, write):
     """Publish the helpers loader only when its name is absent.
 
     ~/.config/hypr/bindings.lua is read and never written. An exact legacy
-    block is not a reason to skip the loader: the direct bind has to pass
-    through the same precedence check. A personal chord with no legacy block
-    does not publish. An existing helpers file that is not this loader is
-    left in place.
+    block is not a reason to skip the loader when the helpers path is absent:
+    the direct bind then passes through the same precedence check. A personal
+    chord with no legacy block does not publish. An existing helpers file is
+    left in place, including one that is not this loader, so a direct bind
+    beside that file is not moved into this check.
     """
     file_state = _bindings_file_state(config_dirfd)
     if file_state == "broken":
@@ -1957,26 +1980,6 @@ def install_panel_bind(config_dirfd, state_dirfd, write):
     return "broken", False
 
 
-def legacy_loader_upgrade(home):
-    """True when the listed direct bind is present and this loader is absent.
-
-    Status reports that. It does not publish. A helpers file that is not
-    this loader stays absent from the flag, so nothing tries to replace it.
-    """
-    config = open_dir_chain(home, BINDINGS_DIR, lock_leaf=False, create=False)
-    try:
-        if not _exact_legacy(config):
-            return False
-        state_fd = _open_state_dir(home, False)
-        try:
-            return _state_bind_kind(state_fd) == "absent"
-        finally:
-            if state_fd is not None:
-                os.close(state_fd)
-    finally:
-        os.close(config)
-
-
 def _open_state_dir(home, create):
     try:
         return open_dir_chain(home, BIND_STATE_DIR, lock_leaf=create, create=create)
@@ -1989,9 +1992,10 @@ def _open_state_dir(home, create):
 def panel_hotkey(home, write):
     """Read the user bindings. write=True creates the loader and reloads.
 
+    write=False, the status check, never creates the loader and never reloads.
     The user's bindings.lua is not opened for write. A new config error does
-    not delete the loader or rewrite bindings.lua: both would be a second
-    chance to replace a file that appeared after the publish.
+    not delete the loader or rewrite bindings.lua: unlinking that name can
+    remove a file the user replaced after the publish.
     """
     config = open_dir_chain(home, BINDINGS_DIR, lock_leaf=False, create=False)
     try:
@@ -2011,9 +2015,11 @@ def panel_hotkey(home, write):
                 return "broken", False
             raise
         observed = combine_hotkey(file_state, live)
-        # A personal chord with no legacy block does not need the loader.
-        # An exact legacy block does: its direct bind is otherwise outside
-        # the precedence check. Status (write False) never publishes.
+        # Status never publishes. Set publishes only when the helpers path
+        # is absent: a personal chord with no legacy block does not need the
+        # loader, and an exact legacy block does, so its direct bind passes
+        # the precedence check. A helpers file that already exists is not
+        # replaced on either path.
         if not write or (observed != "free" and not legacy) or (live and not legacy):
             return observed, False
         # Hyprland was queried above. Read the files again before creating
@@ -2093,10 +2099,7 @@ def main(argv):
             emit({"t": "tools", "missing": ",".join(tool_gaps())})
         elif verb == "hotkey-status":
             state, _wrote = panel_hotkey(home, False)
-            payload = {"t": "hotkey", "state": state}
-            if state in ("ours", "taken") and legacy_loader_upgrade(home):
-                payload["upgrade"] = True
-            emit(payload)
+            emit({"t": "hotkey", "state": state})
         elif verb == "hotkey-set":
             state, wrote = panel_hotkey(home, True)
             emit({"t": "hotkey", "state": state, "wrote": wrote is True})
