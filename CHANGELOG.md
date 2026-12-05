@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+- The full window title shows the radar logo, drawn in the theme accent color.
+- README style and logo packaging: logo files under assets/, the scan screenshot at assets/screenshot.png, and the marketplace card at preview.png.
+
 ## 0.1.4
 
 - The plugin no longer sets or checks its own Hyprland shortcut. It writes nothing under `~/.config/hypr` or `~/.local/state/default/hypr`. The last scan is still `~/.local/state/mellow-ip-scan/last-scan.json`. The README shows the bind line to add by hand. An existing 0.1.2 marked block in `~/.config/hypr/bindings.lua` is left as it is.

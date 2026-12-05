@@ -1,14 +1,17 @@
-# Mellow IP Scan
+# <img src="assets/logo.svg" width="40" height="40" align="top" alt=""> Mellow IP Scan
 
-Keyboard-first local IPv4 scanner for the Omarchy bar. The bar shows how many hosts answered. The dropdown and a separate window show the same result.
+[![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/75975e5b5bf75e7ede3764bcd2950046f7abfe2c/badges/v1/omarchy-plugin.svg)](https://github.com/tcballard/omarchy-badges) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-![Mellow IP Scan showing a fictional scan of 192.0.2.0/24](preview.png)
+Keyboard-first local IPv4 scanner for the [Omarchy](https://omarchy.org/) bar. The bar shows how many hosts answered, and the dropdown and a separate window show the same result.
 
-The first time you open it, if no range is saved, it picks one: the network on the default route when that network is a sensible size, otherwise another private LAN. Tunnel, container, and point-to-point addresses are skipped.
+![Mellow IP Scan showing a fictional scan of 192.0.2.0/24](assets/screenshot.png)
 
-From the dropdown, `v` or Open full (v) opens a window titled Mellow IP Scan and closes the dropdown. The window has no global key. Closing either surface leaves a running scan alone.
-
-The last-scan line uses the same date and time pattern as the clock on the bar. It keeps this panel's own type.
+- The full window title shows the radar logo, drawn in the theme accent color.
+- The plugin does not set a shortcut.
+- One scan covers at most 1024 addresses. Ping finds hosts. TCP port checks stay off until you turn them on.
+- Filters, copy, export, range presets, and Wake-on-LAN work from the keyboard. The same actions are buttons.
+- With no saved range, the first open picks a private LAN and skips tunnel, container, and point-to-point addresses.
+- The window has no global key. Closing the dropdown or the window leaves a running scan alone.
 
 ## Install
 
@@ -21,8 +24,10 @@ omarchy plugin add https://github.com/07dcolem/mellow-ip-scanner.git --enable
 To move it later:
 
 ```bash
-omarchy plugin enable io.github.07dcolem.mellow-ip-scan --section right
+omarchy bar move io.github.07dcolem.mellow-ip-scan --section right
 ```
+
+No sudo or pkexec is required. The plugin does not install packages and does not download anything.
 
 The service stays loaded. If the button does not appear, or after you update the plugin, restart the shell:
 
@@ -36,8 +41,6 @@ Update a git install with:
 omarchy plugin update io.github.07dcolem.mellow-ip-scan
 ```
 
-No sudo or pkexec is required. The plugin does not install packages and does not download anything.
-
 From a local checkout, while that directory is the tree you want the shell to load:
 
 ```bash
@@ -48,7 +51,27 @@ omarchy plugin enable io.github.07dcolem.mellow-ip-scan --section right
 omarchy restart shell
 ```
 
-## What a scan does
+## Remove
+
+```bash
+omarchy plugin remove io.github.07dcolem.mellow-ip-scan
+```
+
+That removes the plugin and its bar entry. It does not delete `~/.local/state/mellow-ip-scan/` or files already written under `~/Downloads/`. Those stay until you delete them. It also leaves any shortcut files an older version already wrote: `~/.local/state/default/hypr/helpers.lua` from 0.1.3, an older `~/.local/state/hypr/bindings.lua`, and a marked block already in `~/.config/hypr/bindings.lua`. The 0.1.3 file, when it is there, sits between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. Deleting that file makes Hyprland load Omarchy's helpers directly again on the next reload. Deleting the older bindings loader makes Hyprland load your bindings file directly again. The marked block is three lines in `~/.config/hypr/bindings.lua`, and deleting those lines removes the shortcut. No background process is left running.
+
+## Compatibility
+
+Last tested on Omarchy 4.6.0-1, on 2026-12-05, on this machine.
+
+## Usage
+
+The first time you open it, if no range is saved, it picks one: the network on the default route when that network is a sensible size, otherwise another private LAN. Tunnel, container, and point-to-point addresses are skipped.
+
+From the dropdown, `v` or Open full (v) opens a window titled Mellow IP Scan and closes the dropdown. The window has no global key. Closing either surface leaves a running scan alone.
+
+The last-scan line uses the same date and time pattern as the clock on the bar. It keeps this panel's own type.
+
+### What a scan does
 
 Host discovery is ICMP via `/usr/bin/ping`. One scan covers at most 1024 addresses. A `/24` and a `/22` fit. Anything larger is refused before a ping is sent.
 
@@ -60,7 +83,7 @@ The address is always the first column, wide enough for a full IPv4 address. Nam
 
 An unresolved name is shown as a dash. If a column needs a program or data file that is not installed, the list and the options page say so. Nothing here fingerprints an operating system, enumerates SMB, or uses nmap, raw sockets, or root.
 
-## Keyboard
+### Keyboard
 
 Open the dropdown from the bar. The plugin does not set a shortcut. This command opens the dropdown:
 
@@ -74,13 +97,13 @@ The window has no key of its own. In the dropdown, `v` opens it and closes the d
 
 `h` and `l`, and the left and right arrows, move left and right in every Omarchy panel. This panel does not use them. The hostname key is `n`.
 
-### Host list
+#### Host list
 
 The cursor is one host, kept in address order. Enter or Space copies its IP. `c`, `m`, and `n` copy the IP, the MAC, and the hostname. `w` sends Wake-on-LAN for that host. `s` starts or stops. `r` detects the subnet again. `e` exports the hosts on screen. `f` opens Filters. `o` opens range, ports, columns, and presets.
 
 Copy, export, wake, and re-detect leave a running scan alone. `s` is what starts and stops it.
 
-### Filters
+#### Filters
 
 `f` opens four rows, in order: hide hosts that did not answer, only hosts with an open port, the text line, and the max latency in milliseconds. `j` and `k` move between them. The text line is labeled IP, name, MAC, or vendor, and the latency line is labeled with its unit. An empty line keeps a faded example in the field until you type. `0` there means the latency limit is off, and that `0` is the faded example until you enter a number. Enter or Space toggles a switch or starts the line.
 
@@ -88,17 +111,17 @@ Filters never start a scan. Dead hosts stay hidden until you show them. You can 
 
 Esc, or Back, returns to the host you left. From this page, `c`, `m`, `n`, and `w` still use that host.
 
-### Range, ports, columns, and presets
+#### Range, ports, columns, and presets
 
 `o` opens the rows in this order: range, re-detect subnet, the TCP-port switch, the port list, the six columns, the preset name, Save preset, then each saved preset. Enter or Space edits a line, re-detects, toggles port checks, raises a column, saves the preset, or applies that preset's range. Keyboard `x` lowers the focused column or removes the focused preset. Esc, or Back, returns to the host you left.
 
 An empty range, port list, or preset name keeps a faded example in the field, such as `192.0.2.0/24` or `home`, until you type. The example stays while that row is highlighted.
 
-### Editing a line
+#### Editing a line
 
 While a line is open, the page keys wait. Left and right, and Home and End, move the caret. Backspace and Delete remove characters. Enter keeps what you typed. Esc puts the previous text back. The line does not read the clipboard. It accepts printable ASCII, up to that line's length cap.
 
-### Keys
+#### Keys
 
 | Key | Action |
 | --- | --- |
@@ -119,7 +142,7 @@ While a line is open, the page keys wait. Left and right, and Home and End, move
 | Enter | While editing a line, keep the text |
 | Esc | While editing a line, cancel |
 
-## Mouse
+### Mouse
 
 On the bar, left click opens the dropdown. Middle click starts or stops. Right click detects the subnet again.
 
@@ -171,14 +194,6 @@ No sudo or pkexec is required. The only packets are ping, the optional TCP conne
 
 The state directory is created when a scan finishes or you export. Opening the panel does not start a scan.
 
-## Removing
-
-```bash
-omarchy plugin remove io.github.07dcolem.mellow-ip-scan
-```
-
-That removes the plugin and its bar entry. It does not delete `~/.local/state/mellow-ip-scan/` or files already written under `~/Downloads/`. Those stay until you delete them. It also leaves any shortcut files an older version already wrote: `~/.local/state/default/hypr/helpers.lua` from 0.1.3, an older `~/.local/state/hypr/bindings.lua`, and a marked block already in `~/.config/hypr/bindings.lua`. The 0.1.3 file, when it is there, sits between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. Deleting that file makes Hyprland load Omarchy's helpers directly again on the next reload. Deleting the older bindings loader makes Hyprland load your bindings file directly again. The marked block is three lines in `~/.config/hypr/bindings.lua`, and deleting those lines removes the shortcut. No background process is left running.
-
 ## Development
 
 ```bash
@@ -187,4 +202,6 @@ That removes the plugin and its bar entry. It does not delete `~/.local/state/me
 
 The tests do not ping the network. They use stand-in programs and the documentation prefix `192.0.2.0/24`. The screenshot above is that same prefix, loaded through a reversible stand-in scan, not a scan of a real LAN.
 
-License: MIT. Copyright (c) 2026 Dylan Coleman.
+## License
+
+[MIT](LICENSE). Copyright (c) 2026 Dylan Coleman.

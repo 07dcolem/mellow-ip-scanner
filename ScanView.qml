@@ -756,11 +756,121 @@ FocusScope {
                         id: titleRow
                         width: parent.width
 
+                        // Full window only. Hidden width is 0 so the dropdown title row stays put.
+                        // SVG strokes are centered; a Rectangle border is drawn inside, so each
+                        // ring is the stroke's outer edge and the border is the scaled stroke.
+                        Item {
+                            id: titleGlyph
+                            property color color: Commons.Color.accent
+                            visible: !root.showWindowButton
+                            readonly property real box: Math.max(1, Math.round(titleText.implicitHeight * 1.15))
+                            width: visible ? box : 0
+                            height: visible ? box : 0
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            readonly property real inkLeft: 60
+                            readonly property real inkTop: 60
+                            readonly property real inkRight: 196
+                            readonly property real inkBottom: 196
+                            readonly property real inkWidth: inkRight - inkLeft
+                            readonly property real inkHeight: inkBottom - inkTop
+                            readonly property real fit: inkWidth > 0 && inkHeight > 0 ? Math.min(width / inkWidth, height / inkHeight) : 0
+                            readonly property real ox: (width - inkWidth * fit) / 2 - inkLeft * fit
+                            readonly property real oy: (height - inkHeight * fit) / 2 - inkTop * fit
+                            readonly property int outerStroke: fit > 0 ? Math.max(1, Math.round(12 * fit)) : 0
+                            readonly property int innerStroke: fit > 0 ? Math.max(1, Math.round(10 * fit)) : 0
+
+                            Rectangle {
+                                x: titleGlyph.ox + 60 * titleGlyph.fit
+                                y: titleGlyph.oy + 60 * titleGlyph.fit
+                                width: 136 * titleGlyph.fit
+                                height: width
+                                radius: width / 2
+                                color: "transparent"
+                                border.width: titleGlyph.outerStroke
+                                border.color: titleGlyph.color
+                                antialiasing: true
+                            }
+
+                            Rectangle {
+                                x: titleGlyph.ox + 93 * titleGlyph.fit
+                                y: titleGlyph.oy + 93 * titleGlyph.fit
+                                width: 70 * titleGlyph.fit
+                                height: width
+                                radius: width / 2
+                                color: "transparent"
+                                border.width: titleGlyph.innerStroke
+                                border.color: titleGlyph.color
+                                opacity: 0.45
+                                antialiasing: true
+                            }
+
+                            Rectangle {
+                                readonly property real span: 34 * Math.SQRT2 * titleGlyph.fit + titleGlyph.outerStroke
+                                width: span
+                                height: titleGlyph.outerStroke
+                                radius: height / 2
+                                x: titleGlyph.ox + 145 * titleGlyph.fit - width / 2
+                                y: titleGlyph.oy + 111 * titleGlyph.fit - height / 2
+                                color: titleGlyph.color
+                                rotation: -45
+                                transformOrigin: Item.Center
+                                antialiasing: true
+                            }
+
+                            Rectangle {
+                                x: titleGlyph.ox + 119 * titleGlyph.fit
+                                y: titleGlyph.oy + 119 * titleGlyph.fit
+                                width: 18 * titleGlyph.fit
+                                height: width
+                                radius: width / 2
+                                color: titleGlyph.color
+                                antialiasing: true
+                            }
+
+                            Rectangle {
+                                x: titleGlyph.ox + 85 * titleGlyph.fit
+                                y: titleGlyph.oy + 139 * titleGlyph.fit
+                                width: 18 * titleGlyph.fit
+                                height: width
+                                radius: width / 2
+                                color: titleGlyph.color
+                                antialiasing: true
+                            }
+
+                            Rectangle {
+                                x: titleGlyph.ox + 137 * titleGlyph.fit
+                                y: titleGlyph.oy + 159 * titleGlyph.fit
+                                width: 18 * titleGlyph.fit
+                                height: width
+                                radius: width / 2
+                                color: titleGlyph.color
+                                antialiasing: true
+                            }
+
+                            Rectangle {
+                                x: titleGlyph.ox + 99 * titleGlyph.fit
+                                y: titleGlyph.oy + 89 * titleGlyph.fit
+                                width: 18 * titleGlyph.fit
+                                height: width
+                                radius: width / 2
+                                color: titleGlyph.color
+                                antialiasing: true
+                            }
+                        }
+
+                        Item {
+                            id: titleGlyphGap
+                            visible: titleGlyph.visible
+                            width: visible ? Style.space(6) : 0
+                            height: 1
+                        }
+
                         Text {
                             id: titleText
                             textFormat: Text.PlainText
                             text: "Mellow IP Scan"
-                            width: Math.min(implicitWidth, Math.max(0, titleRow.width - (openFull.visible ? openFull.implicitWidth + Style.space(8) : 0) - countPill.implicitWidth - Style.space(8)))
+                            width: Math.min(implicitWidth, Math.max(0, titleRow.width - titleGlyph.width - titleGlyphGap.width - (openFull.visible ? openFull.implicitWidth + Style.space(8) : 0) - countPill.implicitWidth - Style.space(8)))
                             color: Commons.Color.popups.text
                             font.family: Style.font.family
                             font.pixelSize: Style.font.title
@@ -770,7 +880,7 @@ FocusScope {
                         }
 
                         Item {
-                            width: Math.max(0, titleRow.width - titleText.width - (openFull.visible ? openFull.implicitWidth + Style.space(8) : 0) - countPill.implicitWidth)
+                            width: Math.max(0, titleRow.width - titleGlyph.width - titleGlyphGap.width - titleText.width - (openFull.visible ? openFull.implicitWidth + Style.space(8) : 0) - countPill.implicitWidth)
                             height: 1
                         }
 

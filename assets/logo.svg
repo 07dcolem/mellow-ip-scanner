@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Mellow IP Scan logo"><title>Mellow IP Scan</title>
+<rect x="2" y="2" width="252" height="252" rx="58" fill="#11141b" stroke="#2a303c" stroke-width="4"/>
+<circle cx="128" cy="128" r="62" fill="none" stroke="#fbbf24" stroke-width="12"/>
+  <circle cx="128" cy="128" r="30" fill="none" stroke="#fbbf24" stroke-width="10" opacity=".45"/>
+  <path d="M128 128 L162 94" stroke="#fbbf24" stroke-width="12" stroke-linecap="round"/>
+  <circle cx="128" cy="128" r="9" fill="#fbbf24"/>
+  <circle cx="94" cy="148" r="9" fill="#e8ebf1"/><circle cx="146" cy="168" r="9" fill="#e8ebf1"/><circle cx="108" cy="98" r="9" fill="#e8ebf1"/>
+</svg>
