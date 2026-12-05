@@ -62,7 +62,7 @@ An unresolved name is shown as a dash. If a column needs a program or data file 
 
 ## Keyboard
 
-Open the dropdown from the bar. After you set it, Super+Alt+N opens that same dropdown. Until then, this command opens it too:
+Open the dropdown from the bar. The plugin does not set a shortcut. This command opens the dropdown:
 
 ```bash
 omarchy-shell shell toggle io.github.07dcolem.mellow-ip-scan
@@ -80,8 +80,6 @@ The cursor is one host, kept in address order. Enter or Space copies its IP. `c`
 
 Copy, export, wake, and re-detect leave a running scan alone. `s` is what starts and stops it.
 
-On the dropdown, while Set Super+Alt+N (b) is on screen, `b` writes that chord and `x` dismisses the offer. After the offer is gone, `x` on the host list does nothing. Delete does the same as `x`.
-
 ### Filters
 
 `f` opens four rows, in order: hide hosts that did not answer, only hosts with an open port, the text line, and the max latency in milliseconds. `j` and `k` move between them. The text line is labeled IP, name, MAC, or vendor, and the latency line is labeled with its unit. An empty line keeps a faded example in the field until you type. `0` there means the latency limit is off, and that `0` is the faded example until you enter a number. Enter or Space toggles a switch or starts the line.
@@ -92,7 +90,7 @@ Esc, or Back, returns to the host you left. From this page, `c`, `m`, `n`, and `
 
 ### Range, ports, columns, and presets
 
-`o` opens the rows in this order: range, re-detect subnet, the TCP-port switch, the port list, the six columns, the preset name, Save preset, then each saved preset. Above the Range and ports label, while Super+Alt+N is free, the Set button is there in the dropdown and in the window. `b` sets it. That button stays until the chord is set. Dismissing the offer under Open full does not hide it. Enter or Space edits a line, re-detects, toggles port checks, raises a column, saves the preset, or applies that preset's range. Keyboard `x` lowers the focused column or removes the focused preset. It does not dismiss either hotkey offer. Esc, or Back, returns to the host you left.
+`o` opens the rows in this order: range, re-detect subnet, the TCP-port switch, the port list, the six columns, the preset name, Save preset, then each saved preset. Enter or Space edits a line, re-detects, toggles port checks, raises a column, saves the preset, or applies that preset's range. Keyboard `x` lowers the focused column or removes the focused preset. Esc, or Back, returns to the host you left.
 
 An empty range, port list, or preset name keeps a faded example in the field, such as `192.0.2.0/24` or `home`, until you type. The example stays while that row is highlighted.
 
@@ -114,8 +112,7 @@ While a line is open, the page keys wait. Left and right, and Home and End, move
 | `e` | Export the hosts on screen |
 | `w` | Wake-on-LAN for the host you left |
 | `v` | Open the full window, from the dropdown only |
-| `b` | Set Super+Alt+N while an offer is showing. The dropdown offer is under Open full. The options offer is on that page in the dropdown and the window |
-| `x`, Delete | When you are not editing a line: on the host list, while the offer is showing, dismiss it. On Options, lower the focused column or remove the focused preset |
+| `x`, Delete | When you are not editing a line: on Options, lower the focused column or remove the focused preset. On the host list, this does nothing |
 | Esc | Back to the same host, then close |
 | Left / right, Home, End | While editing a line, move the caret |
 | Backspace, Delete | While editing a line, remove characters |
@@ -128,7 +125,7 @@ On the bar, left click opens the dropdown. Middle click starts or stops. Right c
 
 Click a host to select it. Double-click it to copy the IP. Scan, Filters, Options, Copy IP, Copy MAC, Copy name, Export, and Wake are buttons for the same actions as the keys. Click a field to edit it. An empty field keeps its faded example until you type. Click a column to raise it, or Lower to move it down. Click a preset to use its range. Remove deletes that preset. Re-detect subnet, Save preset, and Back are rows. Back returns to the same host.
 
-Open full (v) is the same as `v`. Set Super+Alt+N (b) is the same as `b`. The x beside the offer is the same as `x` on the host list.
+Open full (v) is the same as `v`.
 
 When more hosts sit below the visible list, the bottom edge fades and a vertical scrollbar appears. The wheel and the scrollbar move through the rows.
 
@@ -142,21 +139,13 @@ Wake-on-LAN sends one UDP packet to port 9, to the broadcast address of the curr
 
 ## Hotkey
 
-The dropdown offers Super+Alt+N when that chord is free and you have not dismissed the offer. The offer sits under Open full and the host count. `b`, or Set Super+Alt+N (b), checks Hyprland and reads `~/.config/hypr/bindings.lua`. It does not write that file. Opening the panel runs that same read and does not create a file or reload Hyprland. An equivalent spelling of that chord in the file, the same chord already registered in Hyprland, or a physical keycode for the same key counts as taken. The keycode check uses the first configured layout. Super+Alt with some other code, including the webcam resize binds, stays free on a layout whose N key is known.
-
-When the chord is free, Set creates `~/.local/state/default/hypr/helpers.lua` only if that path is absent, then reloads Hyprland. Omarchy loads that file in place of its helpers. The file runs Omarchy's helpers first. It then watches the binds Hyprland parses, from every file, in whatever spelling Hyprland accepts, including a `code:` bind for that same key. After the rest of the config has registered its binds, it adds Super+Alt+N only when that chord is not already present. A personal bind wins, including one loaded from another file or added later, and including one that uses this plugin's description on a different dispatcher. If the helpers path already exists and is not this file, it is left unchanged and the shortcut is not set. A failed write does not create it. A file that appears at that path before publication stays there. If the reload reports a new config error, neither file is deleted or rewritten.
-
-On a new install, nothing is written until you press `b` or click that button. On the host list, `x` dismisses the offer, and the x beside it does the same. That choice is saved, and the offer does not come back. If the chord is already used, the offer is not shown. The full window does not show it.
-
-An older install may still have `~/.local/state/hypr/bindings.lua`, or this block in `~/.config/hypr/bindings.lua`. Neither is replaced or deleted. Opening the panel does not publish the loader. Set publishes it only when the helpers path is absent, including when that exact block is already present, and reloads Hyprland once. The helpers file then holds back only this plugin's own panel id on the exact spelling `SUPER + ALT + N`. A personal bind is registered even when its description is Mellow IP Scan, and that keysym keeps the scanner chord from being added. A personal chord, including a physical keycode for the same key, does the same. An existing helpers file is left in place, so a direct bind beside that file is not moved into this check. The older bindings loader is not deleted. It is held back only when this helpers file is the one Omarchy loads. The loader knows the N keycode for a US, French, German, or British layout (57), for Dvorak and its intl, classic, and alt-intl variants (46), and for Colemak, Colemak-DH, and Workman (44), after the same non-Latin leading rule Omarchy uses. Any other layout, a `chr` or `rus` variant, or a keyboard module that does not answer, does not guess a keycode: every Super+Alt `code:` bind counts as the chord, and Super+Alt+N is added only when no `code:` bind is present. On a listed layout, other codes stay free, including the webcam resize binds. The loader does not call Hyprland while the config is loading.
+The plugin does not set a shortcut. To open the dropdown with Super+Alt+N, add this line to `~/.config/hypr/bindings.lua` yourself:
 
 ```lua
--- mellow-ip-scan: begin
 o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })
--- mellow-ip-scan: end
 ```
 
-That chord opens the dropdown, not the window. Super+Ctrl+N stays the Network panel.
+Version 0.1.2 could add that same line between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. That block is now an ordinary line in your bindings file. It keeps working. Delete the three lines to remove it. Super+Ctrl+N stays the Network panel.
 
 ## Requirements
 
@@ -176,9 +165,8 @@ No sudo or pkexec is required. The only packets are ping, the optional TCP conne
 
 | Path | What it is |
 | --- | --- |
-| `~/.config/omarchy/shell.json` | Range, ports, filters, column order, presets, and whether the offer under Open full was dismissed, on this widget's entry |
+| `~/.config/omarchy/shell.json` | Range, ports, filters, column order, and presets, on this widget's entry |
 | `~/.local/state/mellow-ip-scan/last-scan.json` | Last scan, including the time it finished. Mode 0600 |
-| `~/.local/state/default/hypr/helpers.lua` | Shortcut loader, created only when you set Super+Alt+N and this path is absent. Opening the panel does not create it. Mode 0600. It runs Omarchy's helpers, then adds the chord after config load only when Hyprland has not already registered that key or, on a listed layout, its physical keycode. An unlisted layout treats every Super+Alt `code:` bind as that chord |
 | `~/Downloads/mellow-ip-scan-*.csv` and `.txt` | Exports you asked for |
 
 The state directory is created when a scan finishes or you export. Opening the panel does not start a scan.
@@ -189,7 +177,7 @@ The state directory is created when a scan finishes or you export. Opening the p
 omarchy plugin remove io.github.07dcolem.mellow-ip-scan
 ```
 
-That removes the plugin and its bar entry. It does not delete `~/.local/state/mellow-ip-scan/`, files already written under `~/Downloads/`, `~/.local/state/default/hypr/helpers.lua`, an older `~/.local/state/hypr/bindings.lua`, or a hotkey block already present in `~/.config/hypr/bindings.lua`. Those stay until you delete them. The helpers file is the loader between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. Deleting it makes Hyprland load Omarchy's helpers directly again on the next reload. Deleting the older bindings loader makes Hyprland load your bindings file directly again. The older block is the same three lines in `~/.config/hypr/bindings.lua`. No background process is left running.
+That removes the plugin and its bar entry. It does not delete `~/.local/state/mellow-ip-scan/` or files already written under `~/Downloads/`. Those stay until you delete them. It also leaves any shortcut files an older version already wrote: `~/.local/state/default/hypr/helpers.lua` from 0.1.3, an older `~/.local/state/hypr/bindings.lua`, and a marked block already in `~/.config/hypr/bindings.lua`. The 0.1.3 file, when it is there, sits between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end`. Deleting that file makes Hyprland load Omarchy's helpers directly again on the next reload. Deleting the older bindings loader makes Hyprland load your bindings file directly again. The marked block is three lines in `~/.config/hypr/bindings.lua`, and deleting those lines removes the shortcut. No background process is left running.
 
 ## Development
 

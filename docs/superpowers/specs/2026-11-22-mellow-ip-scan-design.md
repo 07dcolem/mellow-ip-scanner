@@ -52,13 +52,13 @@ The user wants it for the same job as Angry IP Scanner: see live hosts, latency,
 ## Decisions locked with the user
 
 - Pop-out: bar click opens the `KeyboardPanel`. Inside it, `v` or Open full (v) opens a `FloatingWindow` titled Mellow IP Scan. The window has no global key. Closing either surface leaves the scan running.
-- Hotkey: the dropdown offers Super+Alt+N for the dropdown itself, only when that chord is free and the offer has not been dismissed. On a new install, nothing is written until `b` or Set Super+Alt+N (b). Opening the panel does not write the loader or reload Hyprland. Set creates `~/.local/state/default/hypr/helpers.lua` only when the path is absent, and does not write `~/.config/hypr/bindings.lua`. The file runs Omarchy's helpers, then adds the chord after config load only when Hyprland has not already registered it from any file, spelling, or physical keycode for the same key on a listed layout. An unlisted layout counts every Super+Alt `code:` bind and does not guess a keycode. The loader holds back only this plugin's panel id, so a personal bind with the same description stays registered. An exact older marked block is left in place. Set publishes the loader when that block is present and the helpers path is absent. A helpers file that is not this loader is not replaced, and a direct bind beside it stays outside this check. On the host list, `x` dismisses the offer, and the x beside it does the same. Removal does not delete the helpers file, an older bindings loader, or an older marked block.
+- Hotkey: the plugin does not set a shortcut, and it does not read or write Hyprland config. To open the dropdown with Super+Alt+N, add `o.bind("SUPER + ALT + N", "Mellow IP Scan", { panel = "io.github.07dcolem.mellow-ip-scan" })` to `~/.config/hypr/bindings.lua`. A 0.1.2 marked block between `-- mellow-ip-scan: begin` and `-- mellow-ip-scan: end` is left as it is and keeps working. Super+Ctrl+N stays the Network panel.
 - Vendor names: read `/usr/share/hwdata/oui.txt` only. No download, no bundled copy. A missing or rejected file leaves the vendor unknown.
 - Default ports, used only after the user turns checks on: 22, 80, 443, 445, 3389, 9100.
 - Rows: IP stays first. Name, latency, MAC, vendor, ports, and name source follow the Options order, and a column appears only when the row is wide enough. Fields that do not fit stay on the focused row. The list scrolls vertically only. Dead hosts are hidden until the user shows them.
 - Export: the filtered view, CSV and plain text, under `~/Downloads`, names `mellow-ip-scan-YYYYMMDD-HHMMSS.csv` and `.txt`, mode 0600.
 - Presets, the port list, column order, and filter defaults live in the widget's `shell.json` entry, written only when the user saves or changes a setting. The last scan lives in `~/.local/state/mellow-ip-scan/last-scan.json`.
-- Keys: `j`/`k` and up/down move, Enter and Space activate, `s` starts or stops, `r` re-detects the subnet, `f` opens filters, `o` opens range, ports, columns, and presets, `c`/`m`/`n` copy IP, MAC, and hostname of the host you left, `e` exports, `w` sends Wake-on-LAN for that host, `Esc` steps back to that host and then closes. Enter on the host list copies its IP. In the dropdown, `v` opens the full window. While the hotkey offer is showing, `b` sets it and `x` on the host list dismisses it. On a column, Enter raises it and `x` lowers it. On a preset, Enter applies its range and `x` removes it. Hostname is `n` because the panel already uses `h` and `l`.
+- Keys: `j`/`k` and up/down move, Enter and Space activate, `s` starts or stops, `r` re-detects the subnet, `f` opens filters, `o` opens range, ports, columns, and presets, `c`/`m`/`n` copy IP, MAC, and hostname of the host you left, `e` exports, `w` sends Wake-on-LAN for that host, `Esc` steps back to that host and then closes. Enter on the host list copies its IP. In the dropdown, `v` opens the full window. On a column, Enter raises it and `x` lowers it. On a preset, Enter applies its range and `x` removes it. Hostname is `n` because the panel already uses `h` and `l`.
 
 ## Calls made in this design
 
@@ -142,7 +142,7 @@ README states:
 
 `omarchy plugin remove io.github.07dcolem.mellow-ip-scan`
 
-That removes the plugin directory and the bar entry the shell tracks. It does not delete `~/.local/state/mellow-ip-scan/` or `~/Downloads/mellow-ip-scan-*.csv` and `.txt`. Those stay until the user deletes those exact paths. The README lists them. There is no `rm -rf` uninstaller. The Super+Alt+N line, if it is already in the user's bindings, stays until they remove that line. Removal does not delete `~/.local/state/default/hypr/helpers.lua` or an older `~/.local/state/hypr/bindings.lua`.
+That removes the plugin directory and the bar entry the shell tracks. It does not delete `~/.local/state/mellow-ip-scan/` or `~/Downloads/mellow-ip-scan-*.csv` and `.txt`. Those stay until the user deletes those exact paths. The README lists them. There is no `rm -rf` uninstaller. A Super+Alt+N line already in the user's bindings stays until they remove that line. Removal does not delete `~/.local/state/default/hypr/helpers.lua` from 0.1.3 or an older `~/.local/state/hypr/bindings.lua`.
 
 No daemon is left running: the helper is a child of the service and is killed on destruction and on plugin disable.
 
@@ -162,7 +162,7 @@ These are the review rules as they apply here. Implement each one. Do not weaken
 - IPC is parameterless. `status` is small. Loading the plugin does not mutate config or start a scan.
 - No `AGENTS.md`, `CLAUDE.md`, `.claude`, `.codex`, `.agents`, or `SKILL.md` in the tree. The scaffold's repository template is not used, because it ships `AGENTS.md`. Use the minimal plugin generator, then delete any agent-instruction file it still emits.
 - No file over 512 KiB in the repo, no NUL in source, no bundled executable. `preview.png` can wait until a marketplace submission; do not add `setup.png` or any image whose name contains install, setup, or uninstall.
-- README lists every command, the hwdata path, the state path, the Downloads files, the removal command, and the fact that the hotkey is manual. It does not say "no files are written" and it does not say the plugin edits Hyprland.
+- README lists every command, the hwdata path, the state path, the Downloads files, the removal command, and that the plugin does not set a Hyprland shortcut. It does not say "no files are written" and it does not say the plugin edits Hyprland.
 
 ## Tests
 
@@ -173,7 +173,7 @@ These are the review rules as they apply here. Implement each one. Do not weaken
 - A hostname and a vendor containing `<img src="http://127.0.0.1/x">` are stored and would be displayed only as plain text. The QML audit script reports no `Text` missing `textFormat`, and no `TextField`, `TextArea`, `TextInput`, or `TextEdit`.
 - CSV formula prefixes.
 - The scan verb's stdout line cap and the 1024-host refusal, using a fake `ping` on `PATH` inside the test process only. The production helper still execs `/usr/bin/ping` and ignores `PATH`.
-- `omarchy plugin validate` on the tree when the host has the command. The CUA VM is the live check: bar widget, dropdown, floating window, Super+Alt+N, keyboard keys, copy, filters, persistence with timestamp, export, presets, Wake-on-LAN packet construction (the packet bytes, not a mandatory sleeping target), and cancel.
+- `omarchy plugin validate` on the tree when the host has the command. The CUA VM is the live check: bar widget, dropdown, floating window, keyboard keys, copy, filters, persistence with timestamp, export, presets, Wake-on-LAN packet construction (the packet bytes, not a mandatory sleeping target), and cancel.
 
 ## What is left to the builder
 

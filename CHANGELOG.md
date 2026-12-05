@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- The plugin no longer sets or checks its own Hyprland shortcut. It writes nothing under `~/.config/hypr` or `~/.local/state/default/hypr`. The last scan is still `~/.local/state/mellow-ip-scan/last-scan.json`. The README shows the bind line to add by hand. An existing 0.1.2 marked block in `~/.config/hypr/bindings.lua` is left as it is.
+
 ## 0.1.3
 
 - Stopping a scan records the cancel in the signal handler and stops the ping, name-lookup, and port-check programs from another thread. The handler does not take the cleanup lock and does not wait on those programs.

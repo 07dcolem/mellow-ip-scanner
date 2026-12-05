@@ -10,10 +10,6 @@ FocusScope {
 
     property var service: null
     property bool showWindowButton: true
-    readonly property bool hotkeyOfferVisible: showWindowButton && service && service.noted && service.hotkeyState === "free" && !service.hotkeyDismissed
-    // Options keeps the set button while the chord is free. Nothing on that
-    // page hides it, in the dropdown or the window.
-    readonly property bool optionsHotkeyVisible: service && service.noted && service.hotkeyState === "free"
     property string page: "list"
     property bool optionCursorUsed: false
     onPageChanged: {
@@ -223,8 +219,6 @@ FocusScope {
             return strings.t("options.full")
         if (service.statusLine === "nc")
             return strings.t("scan.nc")
-        if (service.statusLine === "hotkey-set")
-            return strings.t("hotkey.set")
         if (service.statusLine.indexOf("export:") === 0)
             return strings.t("export.wrote").arg(Plain.plain(service.statusLine.slice(7), 80))
         if (service.statusLine)
@@ -703,16 +697,7 @@ FocusScope {
         blocked: root.editing
         onMoveRequested: function(dx, dy) { if (dy !== 0) root.move(dy) }
         onActivateRequested: root.activate()
-        onDeleteRequested: {
-            // On the host list, x matches the dismiss button. On Options it
-            // still lowers a column or removes a preset.
-            if (root.page === "list" && root.hotkeyOfferVisible) {
-                if (root.service)
-                    root.service.dismissPanelHotkey()
-                return
-            }
-            root.deletePreset()
-        }
+        onDeleteRequested: root.deletePreset()
         onCloseRequested: {
             if (root.page !== "list")
                 root.backToList()
@@ -746,8 +731,6 @@ FocusScope {
                     root.service.wake(wakeHost.mac)
             } else if (key === "v" && root.showWindowButton) {
                 root.launchWindow()
-            } else if ((key === "b" || key === "B") && root.service && (root.hotkeyOfferVisible || (root.page === "options" && root.optionsHotkeyVisible))) {
-                root.service.setPanelHotkey()
             }
         }
 
@@ -831,42 +814,6 @@ FocusScope {
                         }
                     }
 
-                    Row {
-                        id: hotkeyRow
-                        visible: root.hotkeyOfferVisible
-                        width: parent.width
-                        height: visible ? implicitHeight : 0
-                        spacing: Style.space(4)
-
-                        Item {
-                            width: Math.max(0, hotkeyRow.width - hotkeyOffer.implicitWidth - hotkeyDismiss.implicitWidth - hotkeyRow.spacing)
-                            height: 1
-                        }
-
-                        Button {
-                            id: hotkeyOffer
-                            bordered: true
-                            foreground: Commons.Color.popups.text
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(8)
-                            verticalPadding: Style.space(4)
-                            text: Plain.plain(strings.t("hotkey.offer"), 32)
-                            onClicked: if (root.service) root.service.setPanelHotkey()
-                        }
-
-                        Button {
-                            id: hotkeyDismiss
-                            bordered: true
-                            foreground: Commons.Color.popups.text
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(10)
-                            verticalPadding: Style.space(4)
-                            text: Plain.plain(strings.t("hotkey.dismiss"), 4)
-                            tooltipText: Plain.plain(strings.t("hotkey.dismissTip"), 40)
-                            onClicked: if (root.service) root.service.dismissPanelHotkey()
-                        }
-                    }
-
                     Text {
                         width: parent.width
                         textFormat: Text.PlainText
@@ -879,28 +826,6 @@ FocusScope {
                         font.letterSpacing: 1.2
                         elide: Text.ElideRight
                     }
-                }
-            }
-
-            Text {
-                width: parent.width
-                visible: root.showWindowButton && root.service && (root.service.hotkeyState === "ours" || root.service.hotkeyState === "taken" || root.service.hotkeyState === "broken")
-                height: visible ? implicitHeight : 0
-                wrapMode: Text.WordWrap
-                textFormat: Text.PlainText
-                color: root.service && root.service.hotkeyState === "ours" ? Qt.darker(Commons.Color.popups.text, 1.4) : Commons.Color.accent
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                text: {
-                    if (!root.service)
-                        return ""
-                    if (root.service.hotkeyState === "ours")
-                        return strings.t("hotkey.ours")
-                    if (root.service.hotkeyState === "taken")
-                        return strings.t("hotkey.taken")
-                    if (root.service.hotkeyState === "broken")
-                        return strings.t("hotkey.broken")
-                    return ""
                 }
             }
 
@@ -1331,17 +1256,6 @@ FocusScope {
                 visible: root.page === "options"
                 height: visible ? implicitHeight : 0
 
-                Button {
-                    visible: root.optionsHotkeyVisible
-                    height: visible ? implicitHeight : 0
-                    bordered: true
-                    foreground: Commons.Color.popups.text
-                    fontSize: Style.font.caption
-                    horizontalPadding: Style.space(8)
-                    verticalPadding: Style.space(4)
-                    text: Plain.plain(strings.t("hotkey.offer"), 32)
-                    onClicked: if (root.service) root.service.setPanelHotkey()
-                }
                 PanelSectionHeader {
                     text: strings.t("options.title")
                     foreground: Commons.Color.popups.text

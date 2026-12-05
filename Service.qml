@@ -34,9 +34,6 @@ Item {
     property string presetsText: "[]"
     property string columnsText: "hostname,ms,mac,vendor,ports,source"
     property string missingTools: ""
-    property string hotkeyState: ""
-    property bool hotkeyPending: false
-    property bool hotkeyDismissed: false
     property var hosts: []
     property bool windowOpen: false
     property bool loadedOnce: false
@@ -101,8 +98,6 @@ Item {
             presetsText = clampPresets(incoming.presets)
         if (incoming.columns !== undefined && incoming.columns !== null)
             columnsText = normalizeColumns(incoming.columns)
-        if (incoming.hotkeyDismissed !== undefined)
-            hotkeyDismissed = asBool(incoming.hotkeyDismissed)
         noted = true
     }
 
@@ -132,23 +127,6 @@ Item {
                 out.push(id)
         }
         return out.join(",")
-    }
-
-    function acceptHotkey(value) {
-        var state = String(value || "")
-        if (state === "free" || state === "ours" || state === "taken" || state === "broken")
-            return state
-        return ""
-    }
-
-    function setPanelHotkey() {
-        if (hotkeyState !== "free")
-            return
-        run("hotkey-set", "")
-    }
-
-    function dismissPanelHotkey() {
-        saveSettings({ hotkeyDismissed: true })
     }
 
     function clampPresets(value) {
@@ -183,8 +161,7 @@ Item {
             maxLatencyMs: maxLatencyMs,
             openPortsOnly: openPortsOnly,
             presets: presetsText,
-            columns: columnsText,
-            hotkeyDismissed: hotkeyDismissed
+            columns: columnsText
         }
     }
 
@@ -234,7 +211,7 @@ Item {
     function saveSettings(patch) {
         var merged = snapshot()
         var incoming = patch || ({})
-        var keys = ["range", "portChecks", "ports", "hideDead", "maxLatencyMs", "openPortsOnly", "presets", "columns", "hotkeyDismissed"]
+        var keys = ["range", "portChecks", "ports", "hideDead", "maxLatencyMs", "openPortsOnly", "presets", "columns"]
         for (var i = 0; i < keys.length; i++) {
             if (incoming[keys[i]] !== undefined)
                 merged[keys[i]] = incoming[keys[i]]
@@ -391,14 +368,6 @@ Item {
             missingTools = acceptTools(row.missing || "")
             return
         }
-        if (row.t === "hotkey") {
-            var hotkey = acceptHotkey(row.state || "")
-            if (hotkey !== "")
-                hotkeyState = hotkey
-            if (row.wrote === true)
-                statusLine = "hotkey-set"
-            return
-        }
     }
 
     function consume(chunk, fromScan) {
@@ -525,14 +494,11 @@ Item {
         }
         // Copy, export, wake, detect, and state stay off the scan process
         // so they cannot cancel a ping that is already running. The tool
-        // check and the hotkey read wait their turn instead of replacing
-        // a queued command. Setting the hotkey is a click, so it may queue.
+        // check waits its turn instead of replacing a queued command.
         if (verb === "tools")
             toolsPending = true
-        else if (verb === "hotkey-status")
-            hotkeyPending = true
         if (utilProc.running) {
-            if (verb !== "tools" && verb !== "hotkey-status") {
+            if (verb !== "tools") {
                 utilQueuedVerb = verb
                 utilQueuedBody = line
             }
@@ -540,8 +506,6 @@ Item {
         }
         if (verb === "tools")
             toolsPending = false
-        else if (verb === "hotkey-status")
-            hotkeyPending = false
         launchUtil(verb, line)
     }
 
@@ -693,9 +657,6 @@ Item {
             else if (root.toolsPending) {
                 root.toolsPending = false
                 root.launchUtil("tools", "")
-            } else if (root.hotkeyPending) {
-                root.hotkeyPending = false
-                root.launchUtil("hotkey-status", "")
             }
         }
     }
@@ -805,7 +766,6 @@ Item {
     Component.onCompleted: {
         root.run("read-state", "")
         root.run("tools", "")
-        root.run("hotkey-status", "")
     }
     Component.onDestruction: {
         root.stop()
